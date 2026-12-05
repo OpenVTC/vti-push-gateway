@@ -121,6 +121,15 @@ url = "2"
 # the tree via rustls) so the vulnerable `rsa` crate (Marvin Attack,
 # RUSTSEC-2023-0071) never enters — same "no rsa" stance as VAPID/APNs above.
 aws-lc-rs = "1"
+# Wipes decoded key bytes and serialised snapshot plaintext after use
+# (src/storecrypt.rs). Already in the tree via the crypto crates.
+zeroize = "1"
+# The shared egress guard (IP classification, a DNS-pinning resolver, URL
+# vetting). src/egress.rs keeps the push-specific policy (Web Push host
+# allow-list, default port, APNs topics) and delegates address/resolver checks
+# here, so the gateway and the DID resolvers refuse the same address classes.
+# 0.1.3 is the floor: it refuses the cloud-metadata addresses outside link-local.
+affinidi-net-guard = "0.1.3"
 # Rate limiting in two layers. `governor` (GCRA) is the limiter itself, used
 # directly inside the transport-agnostic dispatch core so that DIDComm — which
 # never passes through axum middleware — is covered too. `tower_governor` is the
@@ -157,8 +166,11 @@ tempfile = "3"
 tikv-jemallocator = { version = "0.7", optional = true }
 
 [dev-dependencies]
+# `dev-loopback` makes `DevLoopback` constructible so the sender tests can dial
+# a local server. Dev-dependency only: a release build cannot opt in.
+affinidi-net-guard = { version = "0.1.3", features = ["dev-loopback"] }
 # Test parties' Ed25519 keys.
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 # Paused-clock tests for the wake send timeout.

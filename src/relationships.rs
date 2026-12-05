@@ -22,12 +22,13 @@
 //! peer's mediator DID) — because they all go through the same `get`/`put`
 //! calls here; there is no separate capability store to forget.
 //!
-//! **The snapshot holds no bearer secrets** (unlike the push registry's), but a
-//! TSP peer opens a relationship with an unauthenticated invite, so the snapshot
-//! is still written owner-only: nothing but the gateway's own TSP handling has
-//! any business reading or writing it, and a world-readable copy would let
-//! another local user watch (and spoof the shape of) this gateway's peer
-//! relationships.
+//! **The snapshot holds no bearer secrets** (unlike the push registry's), but it
+//! does record which peers this gateway talks to, through which mediators — and
+//! its contents decide which peers' traffic the §7.2.2 gate admits. So it is
+//! encrypted at rest with the same key and mechanism as the push registry
+//! ([`crate::storecrypt`], under its own AAD context so the two files cannot be
+//! swapped), fails closed on a bad key or a modified file, and is written
+//! owner-only.
 //!
 //! ## Bounding growth
 //!
@@ -60,6 +61,9 @@ use affinidi_tdk::messaging::{EvictionPolicy, PersistentRelationshipStore, Relat
 use base64::Engine;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+use zeroize::Zeroizing;
+
+use crate::storecrypt::{self, Protection, StoreKey};
 
 /// The concrete durable relationship store the gateway builds — the type the
 /// maintenance loop needs (`evict_idle` / `established_relationships` are on
@@ -105,6 +109,9 @@ pub struct RelationshipFileKv {
     map: RwLock<HashMap<Vec<u8>, Vec<u8>>>,
     /// JSON snapshot path; `None` = in-memory only (no durability).
     path: Option<PathBuf>,
+    /// Snapshot encryption key; `None` writes cleartext, which only
+    /// [`Protection::InsecurePlaintext`] (or an in-memory store) allows.
+    key: Option<StoreKey>,
     /// Set by every mutation, cleared by a snapshot write.
     dirty: AtomicBool,
     /// Snapshot writes performed, for tests.
@@ -131,43 +138,65 @@ impl RelationshipFileKv {
         Self {
             map: RwLock::new(HashMap::new()),
             path: None,
+            key: None,
             dirty: AtomicBool::new(false),
             writes: AtomicU64::new(0),
         }
     }
 
-    /// Open a **durable** store backed by the JSON snapshot at `path`. Loads
-    /// the existing snapshot if present; a missing file starts empty; an
-    /// unparseable file is logged and started empty (rather than refusing to
-    /// boot — peers just re-invite).
+    /// Open a **durable** store backed by the snapshot at `path`, protected as
+    /// `protection` says. Loads the existing snapshot if present; a missing
+    /// file starts empty.
+    ///
+    /// Fails closed exactly like [`crate::store::Store::open`]: a snapshot that
+    /// fails authentication under the current (and any previous) key, an
+    /// encrypted one with no key, or a cleartext one that is not explicitly
+    /// accepted is an error. A cleartext snapshot accepted for migration, or one
+    /// opened by the previous key, is rewritten under the current key before
+    /// this returns. A legacy cleartext snapshot that does not parse is logged
+    /// and started empty, as before (peers just re-invite).
     ///
     /// A snapshot left group- or world-readable by an older build is tightened
     /// to 0600 here, before it is read.
-    pub fn open(path: PathBuf) -> Self {
+    pub fn open(path: PathBuf, protection: &Protection) -> Result<Self, String> {
         crate::secretfile::tighten_to_owner_only(&path);
-        let map = match std::fs::read_to_string(&path) {
-            Ok(s) => match serde_json::from_str::<Snapshot>(&s) {
-                Ok(snap) => snap
-                    .0
-                    .iter()
-                    .filter_map(|(k, v)| Some((unb64(k)?, unb64(v)?)))
-                    .collect(),
-                Err(e) => {
+        let loaded = storecrypt::load(&path, protection, storecrypt::Snapshot::TspRelationships)?;
+        let snap = match loaded.plaintext {
+            None => Snapshot::default(),
+            Some(plain) if loaded.was_cleartext => serde_json::from_slice::<Snapshot>(&plain)
+                .unwrap_or_else(|e| {
                     tracing::error!(error = %e, path = %path.display(),
                         "TSP relationship snapshot is unparseable; starting empty");
-                    HashMap::new()
-                }
-            },
-            Err(_) => HashMap::new(), // missing → fresh
+                    Snapshot::default()
+                }),
+            Some(plain) => serde_json::from_slice::<Snapshot>(&plain).map_err(|e| {
+                format!(
+                    "TSP relationship snapshot {} authenticated but does not parse: {e}",
+                    path.display()
+                )
+            })?,
         };
+        let map: HashMap<Vec<u8>, Vec<u8>> = snap
+            .0
+            .iter()
+            .filter_map(|(k, v)| Some((unb64(k)?, unb64(v)?)))
+            .collect();
         tracing::info!(entries = map.len(), path = %path.display(),
             "TSP relationship store loaded from snapshot");
-        Self {
+        let kv = Self {
             map: RwLock::new(map),
             path: Some(path),
-            dirty: AtomicBool::new(false),
+            key: protection.key().cloned(),
+            dirty: AtomicBool::new(loaded.rewrite),
             writes: AtomicU64::new(0),
+        };
+        if loaded.rewrite && !kv.flush() {
+            kv.dirty.store(false, Ordering::Release);
+            return Err(
+                "could not rewrite the TSP relationship snapshot under the current key".into(),
+            );
         }
+        Ok(kv)
     }
 
     /// Snapshot writes performed so far (tests).
@@ -197,14 +226,33 @@ impl RelationshipFileKv {
                     .collect::<HashMap<_, _>>(),
             );
             match serde_json::to_vec(&snap) {
-                Ok(j) => j,
+                Ok(j) => Zeroizing::new(j),
                 Err(e) => {
                     tracing::error!(error = %e, "serialize TSP relationship snapshot");
                     return false;
                 }
             }
         };
-        match crate::secretfile::write_owner_only_atomic(path, &json) {
+        let sealed;
+        let bytes: &[u8] = match &self.key {
+            Some(key) => {
+                match storecrypt::seal(key, storecrypt::Snapshot::TspRelationships, &json) {
+                    Ok(b) => {
+                        sealed = b;
+                        &sealed
+                    }
+                    Err(e) => {
+                        self.dirty.store(true, Ordering::Release);
+                        tracing::error!(error = %e,
+                            "encrypt TSP relationship snapshot; not written");
+                        return false;
+                    }
+                }
+            }
+            // Only `Protection::InsecurePlaintext` gets here.
+            None => &json,
+        };
+        match crate::secretfile::write_owner_only_atomic(path, bytes) {
             Ok(()) => {
                 self.writes.fetch_add(1, Ordering::Relaxed);
                 true
@@ -288,13 +336,15 @@ impl RelationshipKv for SharedRelationshipKv {
 /// Build the gateway's durable relationship store: a JSON snapshot at `path`
 /// when given, in-memory otherwise (relationships are then lost on restart,
 /// same as the SDK's default, with a warning the caller is expected to log).
-pub fn build_relationship_store(path: Option<PathBuf>) -> Arc<GatewayRelationshipStore> {
-    let kv = match path {
-        Some(p) => RelationshipFileKv::open(p),
+pub fn build_relationship_store(
+    durable: Option<(PathBuf, &Protection)>,
+) -> Result<Arc<GatewayRelationshipStore>, String> {
+    let kv = match durable {
+        Some((path, protection)) => RelationshipFileKv::open(path, protection)?,
         None => RelationshipFileKv::new(),
     };
-    Arc::new(PersistentRelationshipStore::new(SharedRelationshipKv(
-        Arc::new(kv),
+    Ok(Arc::new(PersistentRelationshipStore::new(
+        SharedRelationshipKv(Arc::new(kv)),
     )))
 }
 
@@ -351,6 +401,10 @@ mod tests {
     use affinidi_tdk::messaging::RelationshipStore;
     use affinidi_tdk::tsp::RelationshipState;
 
+    fn prot() -> Protection {
+        Protection::encrypted(storecrypt::test_key(0x42))
+    }
+
     fn tmp_path() -> PathBuf {
         let dir = std::env::temp_dir();
         dir.join(format!(
@@ -369,7 +423,7 @@ mod tests {
     async fn relationship_survives_a_restart_and_admits_a_payload() {
         let path = tmp_path();
         {
-            let store = build_relationship_store(Some(path.clone()));
+            let store = build_relationship_store(Some((path.clone(), &prot()))).unwrap();
             store
                 .set(
                     "did:example:us",
@@ -382,7 +436,7 @@ mod tests {
         }
         // A fresh store instance over the same on-disk snapshot — what a
         // restarted process builds.
-        let store = build_relationship_store(Some(path.clone()));
+        let store = build_relationship_store(Some((path.clone(), &prot()))).unwrap();
         let state = store
             .get("did:example:us", "did:example:peer")
             .await
@@ -399,7 +453,7 @@ mod tests {
     /// ephemeral default and documents the in-memory fallback.
     #[tokio::test]
     async fn without_a_path_nothing_persists() {
-        let store = build_relationship_store(None);
+        let store = build_relationship_store(None).unwrap();
         store
             .set(
                 "did:example:us",
@@ -409,7 +463,7 @@ mod tests {
             .await
             .unwrap();
         drop(store);
-        let store = build_relationship_store(None);
+        let store = build_relationship_store(None).unwrap();
         assert_eq!(
             store
                 .get("did:example:us", "did:example:peer")
@@ -429,9 +483,125 @@ mod tests {
         let path = tmp_path();
         std::fs::write(&path, b"{}").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let _store = build_relationship_store(Some(path.clone()));
+        let migrating =
+            Protection::from_parts(Some(storecrypt::test_key(0x42)), None, true, false).unwrap();
+        let _store = build_relationship_store(Some((path.clone(), &migrating))).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    async fn write_one(path: &std::path::Path, protection: &Protection) {
+        let store = build_relationship_store(Some((path.to_path_buf(), protection))).unwrap();
+        store
+            .set(
+                "did:example:us",
+                "did:example:peer",
+                RelationshipState::Bidirectional,
+            )
+            .await
+            .unwrap();
+        store.backend().flush();
+    }
+
+    /// The snapshot on disk is sealed: no DID appears in it.
+    #[tokio::test]
+    async fn snapshot_is_encrypted_at_rest() {
+        let path = tmp_path();
+        write_one(&path, &prot()).await;
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(storecrypt::kind(&raw), storecrypt::Kind::Sealed);
+        assert!(!raw.windows(11).any(|w| w == b"did:example"));
+        assert!(!String::from_utf8_lossy(&raw).contains("peer"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Tampering, a wrong key, and the registry snapshot's ciphertext swapped
+    /// in (same key, other AAD context) are all refused, file untouched.
+    #[tokio::test]
+    async fn tampered_wrong_key_or_swapped_snapshot_is_refused() {
+        let path = tmp_path();
+        write_one(&path, &prot()).await;
+        let good = std::fs::read(&path).unwrap();
+
+        let mut bad = good.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        std::fs::write(&path, &bad).unwrap();
+        assert!(RelationshipFileKv::open(path.clone(), &prot()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+
+        std::fs::write(&path, &good).unwrap();
+        let wrong = Protection::encrypted(storecrypt::test_key(0x43));
+        assert!(RelationshipFileKv::open(path.clone(), &wrong).is_err());
+
+        let registry = storecrypt::seal(
+            &storecrypt::test_key(0x42),
+            storecrypt::Snapshot::HandleRegistry,
+            b"{}",
+        )
+        .unwrap();
+        std::fs::write(&path, &registry).unwrap();
+        assert!(RelationshipFileKv::open(path.clone(), &prot()).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Cleartext: refused without the migration flag; with it, migrated
+    /// (rewritten sealed in open) and the relationship kept.
+    #[tokio::test]
+    async fn cleartext_snapshot_is_migrated_only_when_asked() {
+        let path = tmp_path();
+        write_one(&path, &Protection::InsecurePlaintext).await;
+        let clear = std::fs::read(&path).unwrap();
+        assert_eq!(storecrypt::kind(&clear), storecrypt::Kind::Cleartext);
+
+        let err = RelationshipFileKv::open(path.clone(), &prot())
+            .err()
+            .unwrap();
+        assert!(
+            err.contains(storecrypt::ENV_STORE_MIGRATE_CLEARTEXT),
+            "{err}"
+        );
+
+        let migrating =
+            Protection::from_parts(Some(storecrypt::test_key(0x42)), None, true, false).unwrap();
+        let kv = RelationshipFileKv::open(path.clone(), &migrating).unwrap();
+        assert_eq!(kv.writes(), 1);
+        drop(kv);
+        assert_eq!(
+            storecrypt::kind(&std::fs::read(&path).unwrap()),
+            storecrypt::Kind::Sealed
+        );
+        let store = build_relationship_store(Some((path.clone(), &prot()))).unwrap();
+        assert_eq!(
+            store
+                .get("did:example:us", "did:example:peer")
+                .await
+                .unwrap(),
+            RelationshipState::Bidirectional
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Rotation: opened via the previous key, rewritten under the current one.
+    #[tokio::test]
+    async fn key_rotation_rewrites_under_the_current_key() {
+        let path = tmp_path();
+        let old = storecrypt::test_key(0x11);
+        write_one(&path, &Protection::encrypted(old.clone())).await;
+        assert!(RelationshipFileKv::open(path.clone(), &prot()).is_err());
+        let rotating = Protection::from_parts(
+            Some(storecrypt::test_key(0x42)),
+            Some(old.clone()),
+            false,
+            false,
+        )
+        .unwrap();
+        let kv = RelationshipFileKv::open(path.clone(), &rotating).unwrap();
+        assert_eq!(kv.writes(), 1);
+        drop(kv);
+        assert!(RelationshipFileKv::open(path.clone(), &prot()).is_ok());
+        assert!(RelationshipFileKv::open(path.clone(), &Protection::encrypted(old)).is_err());
         let _ = std::fs::remove_file(&path);
     }
 }

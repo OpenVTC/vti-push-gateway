@@ -43,8 +43,9 @@ The echo sender is opt-in rather than a fallback: it accepts *every* platform,
 so whenever it is registered a wake for a platform with no credentials reports
 `delivered` without sending anything. With it off, such a `push/register` is
 refused outright. The handle registry is in-memory by default, or **durable**
-via a JSON snapshot when `GATEWAY_STORE_FILE` is set (handles/tokens survive a
-restart).
+via an encrypted snapshot when `GATEWAY_STORE_FILE` is set (handles/tokens
+survive a restart; the snapshot is AES-256-GCM-encrypted under
+`GATEWAY_STORE_KEY_FILE` / `GATEWAY_STORE_KEY`).
 
 **TSP and DIDComm transports** are wired: when `GATEWAY_IDENTITY_FILE`
 provides the gateway's provisioned `did:webvh` identity, one messaging service
@@ -242,11 +243,35 @@ cargo run
 # GATEWAY_FCM_SERVICE_ACCOUNT_FILE=./service-account.json   Google service
 #                       account (Firebase) → enables the FCM sender
 # GATEWAY_STORE_FILE=./gateway-store.json   persist the handle registry to this
-#                       JSON snapshot (survives restart). Omit = in-memory.
-#                       Written owner-only (0600); it holds raw push tokens.
+#                       snapshot (survives restart). Omit = in-memory.
+#                       Written owner-only (0600) and AES-256-GCM-encrypted; it
+#                       holds raw push tokens. REQUIRES one of the two keys below
+#                       (startup fails without one).
+# GATEWAY_STORE_KEY_FILE=./gateway-store.key   the snapshot's 32-byte
+#                       data-encryption key (base64 or hex). Generate with:
+#                       cargo run -- store-keygen ./gateway-store.key
+#                       Permission-checked like the other secret files. Keep it
+#                       off the snapshot's volume and out of its backups.
+# GATEWAY_STORE_KEY=<base64>   the same key from the environment instead (e.g. a
+#                       Kubernetes secretKeyRef). Set only one of the two.
+# GATEWAY_STORE_KEY_FILE_PREVIOUS=./gateway-store.key.old   key rotation: the
+#                       previous key. A snapshot the current key cannot open is
+#                       retried with this one and re-encrypted under the current
+#                       key at startup. (Or GATEWAY_STORE_KEY_PREVIOUS=<base64>.)
+# GATEWAY_RELATIONSHIPS_FILE=./gateway-relationships.json   persist TSP
+#                       relationships (survive restart). Encrypted with the same
+#                       store key (and the same migration/rotation flags) as
+#                       GATEWAY_STORE_FILE. Omit = in-memory.
+# GATEWAY_STORE_MIGRATE_CLEARTEXT=1   one-shot upgrade: accept an existing
+#                       cleartext snapshot (written by an older build), load it
+#                       and rewrite it encrypted at startup. Unset it afterwards;
+#                       without it a cleartext snapshot is refused.
+# GATEWAY_STORE_INSECURE_PLAINTEXT=1   DEVELOPMENT ONLY: run a durable store with
+#                       no key (cleartext snapshot, as before) and accept
+#                       cleartext on read. Never in production.
 # GATEWAY_STRICT_KEY_PERMS=1   refuse to start when a secret file (identity,
-#                       VAPID key, APNs .p8, FCM service account) is readable
-#                       beyond its owner. Unset = warn only.
+#                       VAPID key, APNs .p8, FCM service account, store key) is
+#                       readable beyond its owner. Unset = warn only.
 # GATEWAY_DEV_ECHO_SENDER=1   register the dev echo sender (logs, delivers
 #                       nothing). Opt-in: it accepts EVERY platform, so it makes
 #                       wakes for unconfigured platforms report `delivered`
@@ -445,23 +470,47 @@ Trust Task is pulled from the mediator.
   `GATEWAY_WEBPUSH_ALLOWED_HOSTS` allow-list. The push HTTP client follows no
   redirects, ignores system/environment proxies, is https-only, resolves names
   through a guard that refuses private / loopback / link-local (cloud-metadata)
-  addresses, and has connect/total timeouts. APNs device tokens must be hex and
+  addresses, and has connect/total timeouts. Address classification, URL
+  vetting and the DNS-pinning resolver are the shared `affinidi-net-guard`
+  primitive (the same one the DID resolvers use); the gateway adds only the
+  push-specific rules (host allow-list, default port) and refuses the
+  deprecated 6to4 relay anycast range `192.88.99.0/24`, which that crate
+  currently admits. APNs device tokens must be hex and
   are re-checked before being placed in the request path. This closes the
   register-driven SSRF and redirect/timeout exposure (SEC-4045 PG-1 / PG-5 /
   PG-N2).
-- **Persisted tokens are cleartext, in an owner-only file.** When
+- **Persisted tokens are encrypted at rest, in an owner-only file.** When
   `GATEWAY_STORE_FILE` is set, the raw device tokens and Web Push subscriptions
-  (`endpoint` + `p256dh` + `auth`) are written to that JSON snapshot in
-  cleartext. Treat the file as a credential store, not a cache: those values are
-  bearer secrets, and because `push/register` is anonymous, anyone who reads them
-  can re-register those devices under a controller DID of their own and wake or
-  track them. The gateway therefore writes the snapshot through a private
-  temporary file (mode 0600, unpredictable name, `O_EXCL`, `fsync` before the
-  rename) and tightens an existing snapshot to 0600 when it opens one that is
-  group- or world-readable — with a warning, because anything already leaked
-  stays leaked and those devices should be re-registered. Encryption at rest is
-  tracked separately; it protects backups and detached volumes, not a host
-  compromise.
+  (`endpoint` + `p256dh` + `auth`) are bearer secrets: because `push/register`
+  is anonymous, anyone who reads them can re-register those devices under a
+  controller DID of their own and wake or track them. The snapshot is therefore
+  sealed with AES-256-GCM (`aws-lc-rs`) under a 32-byte data-encryption key
+  supplied separately from the data (`GATEWAY_STORE_KEY_FILE`, or
+  `GATEWAY_STORE_KEY`), with a fresh random nonce on every write and the file's
+  identity and format version bound as associated data. Startup fails closed:
+  no key (without the explicit dev flag `GATEWAY_STORE_INSECURE_PLAINTEXT=1`), a
+  wrong key, a modified file, or a cleartext snapshot (without the one-shot
+  `GATEWAY_STORE_MIGRATE_CLEARTEXT=1`) stops the gateway instead of starting
+  empty and overwriting the registry. The file is still written through a
+  private temporary file (mode 0600, unpredictable name, `O_EXCL`, `fsync`
+  before the rename), and an existing snapshot that is group- or world-readable
+  is tightened to 0600 on open, with a warning. Encryption protects backups,
+  detached volumes and copied images — not a compromised running host, which
+  holds the key. After migrating, treat any copy or backup of the old cleartext
+  snapshot as exposed. The TSP relationship snapshot
+  (`GATEWAY_RELATIONSHIPS_FILE`) is sealed the same way under the same key,
+  with its own associated-data context, so neither file can be swapped for the
+  other.
+- **Rotating the store key.**
+  1. Generate a new key: `vti-push-gateway store-keygen ./gateway-store.key.new`.
+  2. Restart with `GATEWAY_STORE_KEY_FILE` pointing at the new key and
+     `GATEWAY_STORE_KEY_FILE_PREVIOUS` at the old one. At startup each snapshot
+     the new key cannot open is opened with the old key and rewritten under the
+     new one before the gateway serves (startup fails if that rewrite fails).
+  3. Once it has started, remove `GATEWAY_STORE_KEY_FILE_PREVIOUS` and destroy
+     the old key. Backups taken before step 2 still need the old key; keep it
+     only as long as you keep those.
+  A snapshot that neither key opens is refused, not started empty.
 - **Secret files are permission-checked on read.** The identity file, VAPID key,
   APNs `.p8` and FCM service-account JSON are read through one helper that warns
   when a file is group- or world-accessible, and refuses to read it when

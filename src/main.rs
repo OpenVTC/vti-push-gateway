@@ -133,6 +133,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.get(1).map(String::as_str) == Some("vapid-keygen") {
         return vapid_keygen(args.get(2).map(String::as_str));
     }
+    if args.get(1).map(String::as_str) == Some("store-keygen") {
+        return store_keygen(args.get(2).map(String::as_str));
+    }
     if args.get(1).map(String::as_str) == Some("test-wake") {
         return test_wake(&args).await;
     }
@@ -320,10 +323,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Durable store when GATEWAY_STORE_FILE is set (handles/tokens survive a
-    // restart); in-memory otherwise.
-    let store = Arc::new(match std::env::var("GATEWAY_STORE_FILE") {
-        Ok(path) => Store::open_with_limits(path.into(), &egress, store_limits),
-        Err(_) => {
+    // restart); in-memory otherwise. The snapshot is encrypted at rest under
+    // GATEWAY_STORE_KEY_FILE / GATEWAY_STORE_KEY; with neither (and no explicit
+    // insecure dev flag), or a snapshot that fails authentication, startup
+    // stops rather than running on a cleartext or emptied registry.
+    // One protection (current + optional previous key) covers both durable
+    // snapshots; it is only required when at least one of them is configured.
+    let protection = if std::env::var_os("GATEWAY_STORE_FILE").is_some()
+        || std::env::var_os("GATEWAY_RELATIONSHIPS_FILE").is_some()
+    {
+        Some(
+            vti_push_gateway::storecrypt::Protection::from_env()
+                .map_err(|e| format!("store encryption: {e}"))?,
+        )
+    } else {
+        None
+    };
+    let store = Arc::new(match (std::env::var("GATEWAY_STORE_FILE"), &protection) {
+        (Ok(path), Some(protection)) => {
+            Store::open_with_limits(path.into(), &egress, store_limits, protection)
+                .map_err(|e| format!("gateway store: {e}"))?
+        }
+        _ => {
             tracing::warn!(
                 "GATEWAY_STORE_FILE not set — handle registry is in-memory and lost on restart"
             );
@@ -334,18 +355,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (relationships survive a restart); in-memory otherwise, in which case
     // every peer's gate-admitted relationship is wiped on restart and each
     // re-invites before its next message is admitted.
-    let tsp_relationships = match std::env::var("GATEWAY_RELATIONSHIPS_FILE") {
-        Ok(path) => Some(vti_push_gateway::relationships::build_relationship_store(
-            Some(path.into()),
-        )),
-        Err(_) => {
+    let tsp_relationships = match (std::env::var("GATEWAY_RELATIONSHIPS_FILE"), &protection) {
+        (Ok(path), Some(protection)) => Some(
+            vti_push_gateway::relationships::build_relationship_store(Some((
+                path.into(),
+                protection,
+            )))
+            .map_err(|e| format!("TSP relationship store: {e}"))?,
+        ),
+        _ => {
             tracing::warn!(
                 "GATEWAY_RELATIONSHIPS_FILE not set — TSP relationships are in-memory and lost \
                  on restart; every peer re-invites before its next message is admitted"
             );
             Some(vti_push_gateway::relationships::build_relationship_store(
                 None,
-            ))
+            )?)
         }
     };
 
@@ -572,6 +597,28 @@ fn vapid_keygen(path: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     println!("Next:");
     println!("  • run the gateway:  GATEWAY_VAPID_KEY_FILE={path} cargo run");
     println!("  • plugin Settings:  paste the public key as 'Push gateway VAPID public key'");
+    Ok(())
+}
+
+/// `store-keygen [path]`: write a fresh 32-byte store encryption key
+/// (base64) to `path` (default `gateway-store.key`), owner-only from its first
+/// byte, refusing to overwrite — replacing a live key would make the existing
+/// snapshot unreadable. The key is never printed.
+fn store_keygen(path: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
+    let path = path.unwrap_or("gateway-store.key");
+    let key = vti_push_gateway::storecrypt::StoreKey::generate_encoded()?;
+    let mut line = zeroize::Zeroizing::new(key.as_bytes().to_vec());
+    line.push(b'\n');
+    secretfile::write_owner_only_new(Path::new(path), &line).map_err(|e| {
+        if Path::new(path).exists() {
+            format!("{path} already exists — refusing to overwrite a store key")
+        } else {
+            e
+        }
+    })?;
+    println!("Wrote store encryption key (mode 0600): {path}");
+    println!("Keep it apart from the snapshot and its backups. Next:");
+    println!("  GATEWAY_STORE_FILE=./gateway-store.json GATEWAY_STORE_KEY_FILE={path} cargo run");
     Ok(())
 }
 

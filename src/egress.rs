@@ -9,12 +9,15 @@
 //!   no userinfo, no fragment, no IP-literal host, bounded length, and the host
 //!   must match the Web Push service allow-list (exact or label-boundary
 //!   `*.suffix`). Checked at `push/register` and again right before a send.
-//! - [`is_public_ip`] — classifies an address as publicly routable. Loopback,
-//!   private, link-local (cloud metadata), CGNAT, documentation, multicast,
-//!   reserved and the IPv6 forms that embed one of those are all refused.
-//! - [`GuardedResolver`] — a `reqwest` DNS resolver that fails closed when a
-//!   name resolves to any non-public address. The connector dials exactly the
-//!   addresses returned here, so there is no second, unchecked lookup (DNS
+//!   The URL is then vetted by the shared [`affinidi_net_guard`] policy as
+//!   well (scheme, userinfo, literal address class, special-use names).
+//! - Address classification and the DNS-pinning resolver come from
+//!   [`affinidi_net_guard`] — the same primitive the DID resolvers use — rather
+//!   than a local copy. Its [`GuardedResolver`] fails closed when a name
+//!   resolves to any non-globally-routable address (loopback, private,
+//!   link-local / cloud metadata, CGNAT, documentation, multicast, reserved and
+//!   the IPv6 forms that embed one of those), and the connector dials exactly
+//!   the addresses it vetted, so there is no second, unchecked lookup (DNS
 //!   rebinding).
 //! - [`hardened_client_builder`] — the one `reqwest` client configuration every
 //!   push sender uses: no redirects, no proxies, https only, the guarded
@@ -25,9 +28,12 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
+use affinidi_net_guard as net_guard;
+pub use affinidi_net_guard::GuardedResolver;
 use url::{Host, Url};
 
 /// Upper bound on a Web Push endpoint URL, in bytes.
@@ -124,6 +130,15 @@ impl HostRule {
             HostRule::Subdomain(suffix) => host.len() > suffix.len() && host.ends_with(suffix),
         }
     }
+
+    /// The same rule in the shared guard's terms (its `Suffix` also matches
+    /// strictly below the domain, on a label boundary).
+    fn to_net_guard(&self) -> net_guard::HostRule {
+        match self {
+            HostRule::Exact(h) => net_guard::HostRule::Exact(h.clone()),
+            HostRule::Subdomain(suffix) => net_guard::HostRule::Suffix(suffix.clone()),
+        }
+    }
 }
 
 impl fmt::Display for HostRule {
@@ -175,17 +190,24 @@ pub struct EgressPolicy {
     /// addresses so senders can be exercised against a local server. Only the
     /// `#[cfg(test)]` constructor sets it.
     allow_loopback: bool,
+    /// The shared guard policy every push connection resolves under: public
+    /// internet, https only. No host allow-list — APNs and FCM hosts dial
+    /// through the same resolver — so it constrains *addresses*.
+    net: net_guard::EgressPolicy,
+    /// `net` narrowed to the Web Push host allow-list, for vetting endpoints.
+    webpush_net: net_guard::EgressPolicy,
 }
 
 impl Default for EgressPolicy {
     /// The built-in Web Push hosts and no APNs topic restriction.
     fn default() -> Self {
-        Self {
-            webpush_hosts: default_rules(),
-            apns_topics: None,
-            allow_loopback: false,
-        }
+        Self::build(default_rules(), None, false)
     }
+}
+
+/// The production guard policy: globally routable addresses, https only.
+fn production_net_policy() -> net_guard::EgressPolicy {
+    net_guard::EgressPolicy::public_internet().with_schemes(&[net_guard::Scheme::Https])
 }
 
 fn default_rules() -> Vec<HostRule> {
@@ -241,11 +263,29 @@ impl EgressPolicy {
                     .collect::<BTreeSet<_>>()
             })
             .filter(|set| !set.is_empty());
-        Ok(Self {
+        Ok(Self::build(webpush_hosts, apns_topics, false))
+    }
+
+    fn build(
+        webpush_hosts: Vec<HostRule>,
+        apns_topics: Option<BTreeSet<String>>,
+        allow_loopback: bool,
+    ) -> Self {
+        let net = if allow_loopback {
+            loopback_net_policy()
+        } else {
+            production_net_policy()
+        };
+        let list = net_guard::AllowList::new(webpush_hosts.iter().map(HostRule::to_net_guard))
+            .expect("validated Web Push host rules are valid net-guard rules");
+        let webpush_net = net.clone().with_allow_list(list);
+        Self {
             webpush_hosts,
             apns_topics,
-            allow_loopback: false,
-        })
+            allow_loopback,
+            net,
+            webpush_net,
+        }
     }
 
     /// Build the policy from [`ENV_WEBPUSH_ALLOWED_HOSTS`] and
@@ -260,10 +300,7 @@ impl EgressPolicy {
     /// addresses, so a sender can be pointed at a local server.
     #[cfg(test)]
     pub(crate) fn for_loopback_tests() -> Self {
-        Self {
-            allow_loopback: true,
-            ..Self::default()
-        }
+        Self::build(default_rules(), None, true)
     }
 
     /// The effective Web Push host allow-list, for logging.
@@ -320,131 +357,135 @@ impl EgressPolicy {
         }
         match url.host() {
             Some(Host::Domain(host)) => {
-                if self.webpush_hosts.iter().any(|r| r.matches(host)) {
-                    Ok(url)
-                } else {
-                    Err(EgressError::HostNotAllowed)
+                if !self.webpush_hosts.iter().any(|r| r.matches(host)) {
+                    return Err(EgressError::HostNotAllowed);
                 }
             }
-            Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) if loopback_ok => Ok(url),
-            Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => Err(EgressError::IpLiteral),
-            None => Err(EgressError::Unparseable),
+            Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) if loopback_ok => {}
+            Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => return Err(EgressError::IpLiteral),
+            None => return Err(EgressError::Unparseable),
+        }
+        // Second, independent opinion from the shared guard: scheme, userinfo,
+        // literal address class, special-use names and the same allow-list.
+        // The push-specific rules above are stricter, so this only refuses
+        // something they let through if the two ever drift apart.
+        let vet_policy = if loopback_ok {
+            &self.net
+        } else {
+            &self.webpush_net
+        };
+        vet_policy
+            .vet_url(&url)
+            .map_err(EgressError::from_net_guard)?;
+        Ok(url)
+    }
+}
+
+/// The test guard policy: production plus plain http to loopback hosts.
+#[cfg(test)]
+fn loopback_net_policy() -> net_guard::EgressPolicy {
+    net_guard::EgressPolicy::public_internet()
+        .with_schemes(&[net_guard::Scheme::Https, net_guard::Scheme::Http])
+        .with_dev_loopback(
+            net_guard::DevLoopback::acknowledge_ssrf_protection_disabled_for_loopback(),
+        )
+}
+
+/// Outside tests nothing sets `allow_loopback`; fail safe if anything did.
+#[cfg(not(test))]
+fn loopback_net_policy() -> net_guard::EgressPolicy {
+    production_net_policy()
+}
+
+impl EgressError {
+    /// Map a shared-guard refusal onto the gateway's generic, caller-safe
+    /// reasons (never echoing the resolved target).
+    fn from_net_guard(e: net_guard::EgressError) -> Self {
+        match e {
+            net_guard::EgressError::SchemeNotAllowed(_) => EgressError::NotHttps,
+            net_guard::EgressError::UserinfoNotAllowed => EgressError::UserInfo,
+            net_guard::EgressError::PortNotAllowed(_) => EgressError::Port,
+            net_guard::EgressError::BlockedAddress { .. } => EgressError::IpLiteral,
+            net_guard::EgressError::HostNotAllowed(_)
+            | net_guard::EgressError::BlockedName(_)
+            | net_guard::EgressError::CrossOrigin(_) => EgressError::HostNotAllowed,
+            _ => EgressError::Unparseable,
         }
     }
 }
 
 /// Whether `ip` is a publicly routable unicast address the gateway may connect
-/// to. Everything special-purpose is refused, including IPv6 forms that embed
-/// an IPv4 destination (mapped, compatible, NAT64, 6to4), which are classified
-/// by that embedded address.
+/// to: [`affinidi_net_guard::is_globally_routable`], minus [`locally_blocked`].
 pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(a) => is_public_ipv4(a),
-        IpAddr::V6(a) => is_public_ipv6(a),
-    }
+    net_guard::is_globally_routable(ip) && !locally_blocked(ip)
 }
 
-fn is_public_ipv4(a: Ipv4Addr) -> bool {
-    let [o0, o1, o2, _] = a.octets();
-    let blocked = o0 == 0 // 0.0.0.0/8 "this network"
-        || o0 == 10 // 10.0.0.0/8
-        || (o0 == 100 && (64..128).contains(&o1)) // 100.64.0.0/10 CGNAT
-        || o0 == 127 // 127.0.0.0/8 loopback
-        || (o0 == 169 && o1 == 254) // 169.254.0.0/16 link-local, cloud metadata
-        || (o0 == 172 && (16..32).contains(&o1)) // 172.16.0.0/12
-        || (o0 == 192 && o1 == 0 && o2 == 0) // 192.0.0.0/24 IETF protocol assignments
-        || (o0 == 192 && o1 == 0 && o2 == 2) // 192.0.2.0/24 TEST-NET-1
-        || (o0 == 192 && o1 == 88 && o2 == 99) // 192.88.99.0/24 6to4 relay anycast
-        || (o0 == 192 && o1 == 168) // 192.168.0.0/16
-        || (o0 == 198 && (o1 & 0xfe) == 18) // 198.18.0.0/15 benchmarking
-        || (o0 == 198 && o1 == 51 && o2 == 100) // 198.51.100.0/24 TEST-NET-2
-        || (o0 == 203 && o1 == 0 && o2 == 113) // 203.0.113.0/24 TEST-NET-3
-        || o0 >= 224; // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved + broadcast
-    !blocked
+/// Addresses the gateway refuses that `affinidi-net-guard` 0.1.3 classifies as
+/// globally routable: the deprecated 6to4 relay anycast prefix
+/// `192.88.99.0/24` (RFC 7526; IANA "globally reachable: false"), directly or
+/// embedded in an IPv6 address (mapped/compatible, NAT64 `64:ff9b::/96`, 6to4
+/// `2002::/16`). Remove once the shared crate covers it.
+fn locally_blocked(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(a) => Some(a),
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            if let Some(v4) = a.to_ipv4() {
+                Some(v4)
+            } else if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+                Some(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])))
+            } else if s[0] == 0x2002 {
+                Some(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])))
+            } else {
+                None
+            }
+        }
+    };
+    v4.is_some_and(|a| matches!(a.octets(), [192, 88, 99, _]))
 }
 
-fn is_public_ipv6(a: Ipv6Addr) -> bool {
-    if a.is_unspecified() || a.is_loopback() {
-        return false;
-    }
-    // IPv4-mapped (::ffff:a.b.c.d) and deprecated IPv4-compatible (::a.b.c.d):
-    // `to_ipv4` covers both.
-    if let Some(v4) = a.to_ipv4() {
-        return is_public_ipv4(v4);
-    }
-    let s = a.segments();
-    // NAT64 well-known prefix 64:ff9b::/96 embeds the IPv4 destination.
-    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-        return is_public_ipv4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])));
-    }
-    // 6to4 2002::/16 embeds the IPv4 address in segments 1-2.
-    if s[0] == 0x2002 {
-        return is_public_ipv4(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])));
-    }
-    let blocked = (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // 64:ff9b:1::/48 local-use NAT64
-        || (s[0] == 0x0100 && s[1..4] == [0, 0, 0]) // 100::/64 discard-only
-        || (s[0] == 0x2001 && s[1] < 0x0200) // 2001::/23 IETF protocol assignments (incl. Teredo)
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
-        || (s[0] == 0x3fff && s[1] < 0x1000) // 3fff::/20 documentation
-        || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local (incl. fd00:ec2::254)
-        || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
-        || (s[0] & 0xff00) == 0xff00; // ff00::/8 multicast
-    !blocked
+/// The push clients' DNS resolver: the shared [`GuardedResolver`] (which
+/// fails the whole name if any answer is not globally routable, and returns
+/// exactly what it vetted), plus the [`locally_blocked`] gap. A thin wrapper
+/// only for that gap.
+#[derive(Clone, Debug)]
+pub struct PushResolver {
+    guard: GuardedResolver,
 }
 
-/// Raised by [`GuardedResolver`] when a name has no usable public address.
-#[derive(Debug)]
-pub struct BlockedAddress {
-    host: String,
-}
-
-impl fmt::Display for BlockedAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "egress blocked: {} has a non-public address", self.host)
-    }
-}
-
-impl std::error::Error for BlockedAddress {}
-
-/// DNS resolver for push clients that refuses to return a non-public address.
-///
-/// Fails closed on the whole name when *any* answer is non-public, so a
-/// dual-stack or round-robin answer cannot smuggle an internal address past
-/// happy-eyeballs. IP-literal URLs never reach a resolver (the connector dials
-/// them directly), which is why [`EgressPolicy::validate_webpush_endpoint`]
-/// refuses them.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct GuardedResolver {
-    allow_loopback: bool,
-}
-
-impl GuardedResolver {
-    /// A resolver that accepts only public addresses.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn for_policy(policy: &EgressPolicy) -> Self {
+impl PushResolver {
+    /// A resolver vetting answers under `policy`.
+    pub fn new(policy: &EgressPolicy) -> Self {
         Self {
-            allow_loopback: policy.allows_loopback(),
+            guard: GuardedResolver::new(policy.net.clone()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_inner(policy: &EgressPolicy, inner: Arc<dyn reqwest::dns::Resolve>) -> Self {
+        Self {
+            guard: GuardedResolver::new(policy.net.clone()).with_inner(inner),
         }
     }
 }
 
-impl reqwest::dns::Resolve for GuardedResolver {
+impl reqwest::dns::Resolve for PushResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        let allow_loopback = self.allow_loopback;
+        let guard = self.guard.clone();
         Box::pin(async move {
-            // Port 0: reqwest substitutes the URL's port or the scheme default.
-            let addrs: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let acceptable = |ip: IpAddr| is_public_ip(ip) || (allow_loopback && ip.is_loopback());
-            if addrs.is_empty() || addrs.iter().any(|a| !acceptable(a.ip())) {
-                return Err(
-                    Box::new(BlockedAddress { host }) as Box<dyn std::error::Error + Send + Sync>
-                );
+            let host = name.as_str().to_owned();
+            let addrs: Vec<SocketAddr> = guard.resolve(name).await?.collect();
+            if let Some(addr) = addrs
+                .iter()
+                .map(SocketAddr::ip)
+                .find(|ip| locally_blocked(*ip))
+            {
+                return Err(Box::new(net_guard::EgressError::BlockedAddress {
+                    host,
+                    addr,
+                    class: net_guard::classify(addr),
+                })
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
@@ -456,14 +497,32 @@ impl reqwest::dns::Resolve for GuardedResolver {
 /// would bypass the resolver), https only, the [`GuardedResolver`], and
 /// bounded connect/total time.
 pub fn hardened_client_builder(policy: &EgressPolicy) -> reqwest::ClientBuilder {
+    client_builder_with_resolver(policy, PushResolver::new(policy))
+}
+
+fn client_builder_with_resolver(
+    policy: &EgressPolicy,
+    resolver: PushResolver,
+) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .https_only(!policy.allows_loopback())
-        .dns_resolver(GuardedResolver::for_policy(policy))
+        .dns_resolver(Arc::new(resolver))
         .connect_timeout(PUSH_CONNECT_TIMEOUT)
         .timeout(PUSH_REQUEST_TIMEOUT)
         .pool_idle_timeout(PUSH_POOL_IDLE_TIMEOUT)
+}
+
+/// [`hardened_client_builder`] whose guarded resolver looks names up with
+/// `inner` (a stub) instead of the system resolver — the answers are vetted
+/// exactly the same way. Lets tests stage DNS rebinding deterministically.
+#[cfg(test)]
+pub(crate) fn hardened_client_builder_with_inner(
+    policy: &EgressPolicy,
+    inner: Arc<dyn reqwest::dns::Resolve>,
+) -> reqwest::ClientBuilder {
+    client_builder_with_resolver(policy, PushResolver::with_inner(policy, inner))
 }
 
 #[cfg(test)]
@@ -607,12 +666,14 @@ mod tests {
             "fec0::1",
             "ff02::1",
         ];
-        for ip in blocked {
-            assert!(
-                !is_public_ip(ip.parse().unwrap()),
-                "{ip} must be non-public"
-            );
-        }
+        let wrongly_public: Vec<_> = blocked
+            .iter()
+            .filter(|ip| is_public_ip(ip.parse().unwrap()))
+            .collect();
+        assert!(
+            wrongly_public.is_empty(),
+            "must be non-public: {wrongly_public:?}"
+        );
         let public = [
             "8.8.8.8",
             "142.250.72.10",
@@ -625,9 +686,14 @@ mod tests {
             "2001:4860:4860::8888",
             "2607:f8b0:4005:80a::200a",
         ];
-        for ip in public {
-            assert!(is_public_ip(ip.parse().unwrap()), "{ip} must be public");
-        }
+        let wrongly_blocked: Vec<_> = public
+            .iter()
+            .filter(|ip| !is_public_ip(ip.parse().unwrap()))
+            .collect();
+        assert!(
+            wrongly_blocked.is_empty(),
+            "must be public: {wrongly_blocked:?}"
+        );
     }
 
     #[test]
@@ -711,9 +777,15 @@ mod tests {
     async fn guarded_resolver_refuses_loopback_names() {
         use reqwest::dns::{Name, Resolve};
         let name = || Name::from_str("localhost").unwrap();
-        assert!(GuardedResolver::new().resolve(name()).await.is_err());
+        let prod = EgressPolicy::default();
+        assert!(
+            GuardedResolver::new(prod.net.clone())
+                .resolve(name())
+                .await
+                .is_err()
+        );
         let addrs: Vec<SocketAddr> =
-            GuardedResolver::for_policy(&EgressPolicy::for_loopback_tests())
+            GuardedResolver::new(EgressPolicy::for_loopback_tests().net.clone())
                 .resolve(name())
                 .await
                 .expect("test policy resolves localhost")
@@ -780,19 +852,14 @@ mod tests {
             .expect_err("a name resolving to loopback must be refused");
         let elapsed = started.elapsed();
 
-        // Walk the source chain: the refusal must be `BlockedAddress`, not
-        // something that merely looks like it from the outside.
-        let mut chain = err.to_string();
-        let mut source: Option<&(dyn std::error::Error + 'static)> =
-            std::error::Error::source(&err);
-        while let Some(e) = source {
-            chain.push_str(" / ");
-            chain.push_str(&e.to_string());
-            source = e.source();
-        }
+        // Walk the source chain: the refusal must be the guard's
+        // `BlockedAddress`, not something that merely looks like it.
         assert!(
-            chain.contains("non-public address"),
-            "the guarded resolver must be what refused: {chain}"
+            matches!(
+                net_guard::blocked_in_chain(&err),
+                Some(net_guard::EgressError::BlockedAddress { .. })
+            ),
+            "the guarded resolver must be what refused: {err:?}"
         );
         assert_eq!(
             accepted.load(Ordering::SeqCst),
@@ -802,6 +869,169 @@ mod tests {
         assert!(
             elapsed < PUSH_CONNECT_TIMEOUT,
             "a refusal is a lookup, not a connect attempt: took {elapsed:?}"
+        );
+    }
+
+    // ── DNS rebinding to private addresses ────────────────────────────────
+
+    /// A stub resolver: every name resolves to `addrs`, and each lookup is
+    /// counted, so a test can stage what a hostile DNS server would answer.
+    #[derive(Clone)]
+    struct StubDns {
+        addrs: Vec<IpAddr>,
+        lookups: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl StubDns {
+        fn new(addrs: &[&str]) -> Self {
+            Self {
+                addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+                lookups: Arc::default(),
+            }
+        }
+    }
+
+    impl reqwest::dns::Resolve for StubDns {
+        fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let addrs: Vec<SocketAddr> = self
+                .addrs
+                .iter()
+                .map(|ip| SocketAddr::new(*ip, 0))
+                .collect();
+            Box::pin(async move { Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs) })
+        }
+    }
+
+    /// An allow-listed push host whose DNS answer is a private, link-local
+    /// (cloud metadata), CGNAT or embedded-private address is refused by the
+    /// resolver. The endpoint passes URL validation — the name is fine — so
+    /// this is the only layer that can catch it.
+    #[tokio::test]
+    async fn resolver_refuses_allow_listed_host_rebound_to_private_addresses() {
+        use reqwest::dns::{Name, Resolve};
+        let policy = EgressPolicy::default();
+        assert!(
+            policy
+                .validate_webpush_endpoint("https://fcm.googleapis.com/fcm/send/x")
+                .is_ok()
+        );
+        for private in [
+            "10.0.0.5",
+            "172.16.1.1",
+            "192.168.0.10",
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "::1",
+            "fd00:ec2::254",
+            "fe80::1",
+            "::ffff:10.0.0.5",
+            "64:ff9b::a9fe:a9fe",
+            // The local gap over affinidi-net-guard 0.1.3 (6to4 relay anycast).
+            "192.88.99.1",
+            "2002:c058:6301::1",
+            "::ffff:192.88.99.1",
+        ] {
+            let resolver = PushResolver::with_inner(&policy, Arc::new(StubDns::new(&[private])));
+            let res = resolver
+                .resolve(Name::from_str("fcm.googleapis.com").unwrap())
+                .await;
+            assert!(res.is_err(), "{private} must be refused");
+        }
+        // A public answer is passed through.
+        let resolver =
+            PushResolver::with_inner(&policy, Arc::new(StubDns::new(&["142.250.72.10"])));
+        assert!(
+            resolver
+                .resolve(Name::from_str("fcm.googleapis.com").unwrap())
+                .await
+                .is_ok()
+        );
+    }
+
+    /// A mixed answer — one public address, one private — is refused as a
+    /// whole, so happy-eyeballs cannot pick the private one.
+    #[tokio::test]
+    async fn resolver_refuses_a_mixed_public_and_private_answer() {
+        use reqwest::dns::{Name, Resolve};
+        let resolver = PushResolver::with_inner(
+            &EgressPolicy::default(),
+            Arc::new(StubDns::new(&["142.250.72.10", "10.0.0.5"])),
+        );
+        assert!(
+            resolver
+                .resolve(Name::from_str("fcm.googleapis.com").unwrap())
+                .await
+                .is_err()
+        );
+    }
+
+    /// End to end through the client every sender uses: an allow-listed push
+    /// host that DNS rebinds to the loopback address of a live listener is
+    /// refused by the guard before any socket is opened — on the first request
+    /// and on every later one (each connection re-resolves and re-vets, so a
+    /// rebind after a first, benign answer is caught too).
+    #[tokio::test]
+    async fn hardened_client_refuses_allow_listed_host_rebound_to_loopback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                held.push(sock);
+            }
+        });
+
+        let policy = EgressPolicy::default();
+        let dns = StubDns::new(&["127.0.0.1"]);
+        let lookups = dns.lookups.clone();
+        let client = hardened_client_builder_with_inner(&policy, Arc::new(dns))
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let err = client
+                .post(format!("https://fcm.googleapis.com:{port}/fcm/send/x"))
+                .send()
+                .await
+                .expect_err("rebinding to loopback must be refused");
+            assert!(
+                matches!(
+                    net_guard::blocked_in_chain(&err),
+                    Some(net_guard::EgressError::BlockedAddress { .. })
+                ),
+                "the guard must be what refused: {err:?}"
+            );
+        }
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            2,
+            "each attempt re-resolves"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "nothing was dialled");
+    }
+
+    /// The shared guard's vetting runs on Web Push endpoints too: even an
+    /// operator allow-list naming `localhost` cannot admit it (special-use
+    /// name), while an allow-listed internal name passes vetting (its resolved
+    /// addresses are still checked at connect time).
+    #[test]
+    fn operator_allow_list_cannot_admit_localhost() {
+        let p = EgressPolicy::from_config(Some("localhost, push.corp.internal"), None).unwrap();
+        assert_eq!(
+            p.validate_webpush_endpoint("https://localhost/x").err(),
+            Some(EgressError::HostNotAllowed)
+        );
+        assert!(
+            p.validate_webpush_endpoint("https://push.corp.internal/x")
+                .is_ok()
         );
     }
 }

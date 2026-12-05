@@ -17,5 +17,6 @@ pub mod resolver;
 pub mod secretfile;
 pub mod sender;
 pub mod store;
+pub mod storecrypt;
 pub mod tsp;
 pub mod types;

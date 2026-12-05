@@ -12,10 +12,16 @@
 //! Web Push endpoints with their `p256dh`/`auth` subscription secrets. Those are
 //! bearer credentials: whoever reads them can wake those devices, and — because
 //! `push/register` is anonymous — can re-register them under a controller DID of
-//! their own choosing. So the snapshot is written through a private temporary
-//! file (mode 0600, unpredictable name, `O_EXCL`), flushed with `sync_all`, then
-//! renamed into place; and a snapshot found readable beyond its owner is
-//! tightened when it is opened.
+//! their own choosing. So the snapshot is **encrypted at rest** (AES-256-GCM
+//! under a separately supplied key, see [`crate::storecrypt`]), written through
+//! a private temporary file (mode 0600, unpredictable name, `O_EXCL`), flushed
+//! with `sync_all`, then renamed into place; and a snapshot found readable
+//! beyond its owner is tightened when it is opened.
+//!
+//! Opening fails closed: a snapshot that fails authentication (wrong key,
+//! tampering), an encrypted snapshot with no key, or a cleartext snapshot when
+//! cleartext is not explicitly accepted is an error, never "start empty" — an
+//! empty start would overwrite the real registry on the next flush.
 //!
 //! ## Why this file is more than a `HashMap`
 //!
@@ -47,8 +53,11 @@ use affinidi_did_common::scid::{same_reference, strip_scid_src};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use zeroize::Zeroizing;
+
 use crate::egress::EgressPolicy;
 use crate::secretfile;
+use crate::storecrypt::{self, Protection, StoreKey};
 use crate::types::{PushRegistration, WakeTriggerPolicy, is_bounded_did};
 
 /// Unix seconds, or 0 if the clock is before the epoch.
@@ -63,7 +72,7 @@ fn now_secs() -> u64 {
 #[derive(Serialize, Deserialize)]
 pub struct HandleRecord {
     /// The raw platform push token. Never returned to triggers or the VTA; sent
-    /// only to the platform push service, and written in cleartext to the
+    /// only to the platform push service, and written AEAD-encrypted to the
     /// owner-only snapshot file when persistence is enabled.
     pub registration: PushRegistration,
     /// The DID of the VTA allowed to provision this handle's allowlist.
@@ -203,6 +212,9 @@ pub struct Store {
     state: RwLock<State>,
     /// JSON snapshot path; `None` = in-memory only (no durability).
     path: Option<PathBuf>,
+    /// Snapshot encryption key; `None` writes cleartext, which only
+    /// [`Protection::InsecurePlaintext`] (or an in-memory store) allows.
+    key: Option<StoreKey>,
     limits: StoreLimits,
     /// Set by every mutation, cleared by a snapshot write.
     dirty: AtomicBool,
@@ -216,6 +228,7 @@ impl Default for Store {
         Self {
             state: RwLock::new(State::default()),
             path: None,
+            key: None,
             limits: StoreLimits::default(),
             dirty: AtomicBool::new(false),
             writes: AtomicU64::new(0),
@@ -255,16 +268,23 @@ impl Store {
         Self {
             state: RwLock::new(State::default()),
             path: None,
+            key: None,
             limits,
             dirty: AtomicBool::new(false),
             writes: AtomicU64::new(0),
         }
     }
 
-    /// Open a **durable** store backed by the JSON snapshot at `path`. Loads the
-    /// existing snapshot if present; a missing file starts empty; an unparseable
-    /// file is logged and started empty (rather than refusing to boot — devices
-    /// re-register).
+    /// Open a **durable** store backed by the snapshot at `path`, protected as
+    /// `protection` says. Loads the existing snapshot if present; a missing file
+    /// starts empty.
+    ///
+    /// Fails closed (returns `Err`, so the gateway refuses to start) when the
+    /// snapshot cannot be read, fails authentication (wrong key or modified),
+    /// is encrypted but no key is configured, has an unknown format version, or
+    /// is cleartext and `protection` does not accept cleartext. A cleartext
+    /// snapshot that *is* accepted under a key (migration) is rewritten
+    /// encrypted before this returns; if that write fails, so does the open.
     ///
     /// Records that fail current registration validation under `policy` (e.g.
     /// stored before endpoint validation existed) are dropped with a warning;
@@ -275,23 +295,43 @@ impl Store {
     /// warning matters as much as the fix: the tokens in it have already been
     /// readable, so they should be treated as exposed and the devices
     /// re-registered.
-    pub fn open(path: PathBuf, policy: &EgressPolicy) -> Self {
-        Self::open_with_limits(path, policy, StoreLimits::default())
+    pub fn open(
+        path: PathBuf,
+        policy: &EgressPolicy,
+        protection: &Protection,
+    ) -> Result<Self, String> {
+        Self::open_with_limits(path, policy, StoreLimits::default(), protection)
     }
 
     /// [`Store::open`] with explicit limits.
     ///
     /// The tightening happens here rather than in [`Store::open`] so that every
     /// durable open gets it, and before the snapshot is read.
-    pub fn open_with_limits(path: PathBuf, policy: &EgressPolicy, limits: StoreLimits) -> Self {
+    pub fn open_with_limits(
+        path: PathBuf,
+        policy: &EgressPolicy,
+        limits: StoreLimits,
+        protection: &Protection,
+    ) -> Result<Self, String> {
         secretfile::tighten_to_owner_only(&path);
-        let mut handles: HashMap<String, HandleRecord> = match std::fs::read_to_string(&path) {
-            Ok(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
-                tracing::error!(error = %e, path = %path.display(),
-                    "gateway store snapshot is unparseable; starting empty");
-                HashMap::new()
-            }),
-            Err(_) => HashMap::new(), // missing → fresh
+        let snap = storecrypt::Snapshot::HandleRegistry;
+        let loaded = storecrypt::load(&path, protection, snap)?;
+        let rewrite = loaded.rewrite;
+        let mut handles: HashMap<String, HandleRecord> = match loaded.plaintext {
+            None => HashMap::new(),
+            Some(plain) if loaded.was_cleartext => {
+                serde_json::from_slice(&plain).unwrap_or_else(|e| {
+                    tracing::error!(error = %e, path = %path.display(),
+                        "gateway store snapshot is unparseable; starting empty");
+                    HashMap::new()
+                })
+            }
+            Some(plain) => serde_json::from_slice(&plain).map_err(|e| {
+                format!(
+                    "gateway store snapshot {} authenticated but does not parse: {e}",
+                    path.display()
+                )
+            })?,
         };
         handles.retain(|_, rec| {
             let verdict = rec.registration.validate(policy).and_then(|()| {
@@ -332,13 +372,23 @@ impl Store {
             by_token: HashMap::new(),
         };
         state.reindex();
-        Self {
+        let store = Self {
             state: RwLock::new(state),
             path: Some(path),
+            key: protection.key().cloned(),
             limits,
-            dirty: AtomicBool::new(false),
+            dirty: AtomicBool::new(rewrite),
             writes: AtomicU64::new(0),
+        };
+        if rewrite && !store.flush() {
+            // Don't run on with cleartext (or an old-key file) still on disk
+            // believing it replaced.
+            store.dirty.store(false, Ordering::Release);
+            return Err(
+                "could not rewrite the gateway store snapshot under the current key".into(),
+            );
         }
+        Ok(store)
     }
 
     /// The configured limits.
@@ -382,14 +432,30 @@ impl Store {
         let json = {
             let state = self.state.read().unwrap();
             match serde_json::to_vec(&state.handles) {
-                Ok(j) => j,
+                Ok(j) => Zeroizing::new(j),
                 Err(e) => {
                     tracing::error!(error = %e, "serialize gateway store snapshot");
                     return false;
                 }
             }
         };
-        match secretfile::write_owner_only_atomic(path, &json) {
+        let sealed;
+        let bytes: &[u8] = match &self.key {
+            Some(key) => match storecrypt::seal(key, storecrypt::Snapshot::HandleRegistry, &json) {
+                Ok(b) => {
+                    sealed = b;
+                    &sealed
+                }
+                Err(e) => {
+                    self.dirty.store(true, Ordering::Release);
+                    tracing::error!(error = %e, "encrypt gateway store snapshot; not written");
+                    return false;
+                }
+            },
+            // Only `Protection::InsecurePlaintext` gets here.
+            None => &json,
+        };
+        match secretfile::write_owner_only_atomic(path, bytes) {
             Ok(()) => {
                 self.writes.fetch_add(1, Ordering::Relaxed);
                 true
@@ -627,8 +693,26 @@ mod tests {
         }
     }
 
+    /// The key every test store is sealed under.
+    fn key() -> StoreKey {
+        storecrypt::test_key(0x42)
+    }
+
+    /// A durable, encrypted store that refuses cleartext (the production shape).
     fn open(path: PathBuf) -> Store {
-        Store::open(path, &EgressPolicy::default())
+        try_open(path, Protection::encrypted(key())).expect("open test store")
+    }
+
+    fn try_open(path: PathBuf, protection: Protection) -> Result<Store, String> {
+        Store::open(path, &EgressPolicy::default(), &protection)
+    }
+
+    /// Decrypt the snapshot on disk with the test key.
+    fn decrypt_snapshot(path: &std::path::Path) -> String {
+        let bytes = std::fs::read(path).unwrap();
+        let plain = storecrypt::open(&key(), storecrypt::Snapshot::HandleRegistry, &bytes)
+            .expect("snapshot decrypts");
+        String::from_utf8(plain.to_vec()).unwrap()
     }
 
     /// The controller DID `provision_self` acts as. Handles it provisions must
@@ -857,9 +941,9 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        // And the real snapshot has the token.
-        let snapshot = std::fs::read_to_string(&path).unwrap();
-        assert!(snapshot.contains(&"a1".repeat(32)), "{snapshot}");
+        // And the real snapshot has the token (inside the ciphertext).
+        let snapshot = decrypt_snapshot(&path);
+        assert!(snapshot.contains(&"a1".repeat(32)));
     }
 
     /// An in-memory store (no path) works and writes no file.
@@ -901,7 +985,11 @@ mod tests {
         });
         std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
-        let store = open(path);
+        let store = try_open(
+            path,
+            Protection::from_parts(Some(key()), None, true, false).unwrap(),
+        )
+        .unwrap();
         assert_eq!(store.len(), 2, "both legacy records load");
         // created_at defaulted to 0 → the unprovisioned one is already stale.
         assert_eq!(store.sweep_unprovisioned(86_400, now_secs()), 1);
@@ -1215,10 +1303,10 @@ mod tests {
                 0o600,
                 "open must tighten a snapshot left at {loose:04o}"
             );
-            // The tokens really are in there in cleartext, so the mode is
+            // The tokens really are in there (encrypted), so the mode is
             // protecting something rather than guarding an empty file.
             assert!(
-                std::fs::read_to_string(&path).unwrap().contains(&token),
+                decrypt_snapshot(&path).contains(&token),
                 "the snapshot holds the raw token, so it is a secret file"
             );
             assert!(
@@ -1240,5 +1328,199 @@ mod tests {
                 "the rewrite after tightening {loose:04o} must stay 0600"
             );
         }
+    }
+
+    // ── Encryption at rest (SEC-4254) ──────────────────────────────────────
+
+    /// The snapshot on disk never contains the raw token or subscription
+    /// secret, and it round-trips through a reopen with the same key.
+    #[test]
+    fn snapshot_is_encrypted_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway-store.json");
+        let token = "a1".repeat(32);
+        {
+            let store = open(path.clone());
+            store
+                .insert("h1".into(), apns("a1"), CONTROLLER.into())
+                .unwrap();
+            provision_self(&store, "h1");
+        }
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(storecrypt::kind(&raw), storecrypt::Kind::Sealed);
+        assert!(
+            !raw.windows(token.len()).any(|w| w == token.as_bytes()),
+            "the raw token must not appear on disk"
+        );
+        assert!(
+            !raw.windows(CONTROLLER.len())
+                .any(|w| w == CONTROLLER.as_bytes()),
+            "no record field appears on disk in cleartext"
+        );
+        let reopened = open(path);
+        assert!(matches!(
+            reopened.authorize_wake("h1", "did:key:zT"),
+            WakeAuthz::Allowed(_)
+        ));
+    }
+
+    /// A modified snapshot is refused (fail closed), not started empty — an
+    /// empty start would overwrite the real registry on the next flush.
+    #[test]
+    fn tampered_snapshot_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway-store.json");
+        {
+            let store = open(path.clone());
+            store
+                .insert("h1".into(), apns("a1"), CONTROLLER.into())
+                .unwrap();
+        }
+        let mut raw = std::fs::read(&path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x80;
+        std::fs::write(&path, &raw).unwrap();
+        let err = try_open(path.clone(), Protection::encrypted(key()))
+            .err()
+            .expect("tampered snapshot must be refused");
+        assert!(err.contains("failed authentication"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), raw, "file left untouched");
+    }
+
+    /// A snapshot sealed under one key does not open under another.
+    #[test]
+    fn wrong_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway-store.json");
+        {
+            let store = open(path.clone());
+            store
+                .insert("h1".into(), apns("a1"), CONTROLLER.into())
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let err = try_open(
+            path.clone(),
+            Protection::encrypted(storecrypt::test_key(0x43)),
+        )
+        .err()
+        .expect("wrong key must be refused");
+        assert!(err.contains("failed authentication"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "file left untouched");
+    }
+
+    /// An encrypted snapshot with no key configured is refused, even under the
+    /// insecure plaintext flag.
+    #[test]
+    fn encrypted_snapshot_without_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway-store.json");
+        {
+            let store = open(path.clone());
+            store
+                .insert("h1".into(), apns("a1"), CONTROLLER.into())
+                .unwrap();
+        }
+        assert!(try_open(path, Protection::InsecurePlaintext).is_err());
+    }
+
+    /// Migration: a cleartext snapshot is loaded once under the migration flag,
+    /// rewritten encrypted immediately, and refused as cleartext afterwards.
+    #[test]
+    fn cleartext_snapshot_is_migrated_once_then_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway-store.json");
+        let token = "a1".repeat(32);
+        // An old build's cleartext snapshot.
+        {
+            let store = try_open(path.clone(), Protection::InsecurePlaintext).unwrap();
+            store
+                .insert("h1".into(), apns("a1"), CONTROLLER.into())
+                .unwrap();
+            provision_self(&store, "h1");
+        }
+        let cleartext = std::fs::read(&path).unwrap();
+        assert_eq!(storecrypt::kind(&cleartext), storecrypt::Kind::Cleartext);
+        assert!(String::from_utf8_lossy(&cleartext).contains(&token));
+
+        // Without the migration flag, a configured key refuses it.
+        let err = try_open(path.clone(), Protection::encrypted(key()))
+            .err()
+            .expect("cleartext must be refused without the migration flag");
+        assert!(
+            err.contains(storecrypt::ENV_STORE_MIGRATE_CLEARTEXT),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), cleartext, "left untouched");
+
+        // With it: loaded, and rewritten encrypted before `open` returns.
+        let migrating = Protection::from_parts(Some(key()), None, true, false).unwrap();
+        let store = try_open(path.clone(), migrating).unwrap();
+        assert_eq!(store.writes(), 1, "the migration rewrite happened in open");
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(storecrypt::kind(&raw), storecrypt::Kind::Sealed);
+        assert!(!raw.windows(token.len()).any(|w| w == token.as_bytes()));
+        assert!(matches!(
+            store.authorize_wake("h1", "did:key:zT"),
+            WakeAuthz::Allowed(_)
+        ));
+        drop(store);
+
+        // Afterwards the encrypted file opens without the flag...
+        assert_eq!(open(path.clone()).len(), 1);
+        // ...and a cleartext file swapped back in is refused again.
+        std::fs::write(&path, &cleartext).unwrap();
+        assert!(try_open(path, Protection::encrypted(key())).is_err());
+    }
+
+    /// The insecure dev mode keeps the pre-SEC-4254 cleartext behaviour.
+    #[test]
+    fn insecure_plaintext_mode_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway-store.json");
+        {
+            let store = try_open(path.clone(), Protection::InsecurePlaintext).unwrap();
+            store
+                .insert("h1".into(), apns("a1"), CONTROLLER.into())
+                .unwrap();
+        }
+        assert_eq!(
+            try_open(path, Protection::InsecurePlaintext).unwrap().len(),
+            1
+        );
+    }
+
+    /// Key rotation: a snapshot sealed under the old key opens with the new key
+    /// plus the old one as `previous`, is rewritten under the new key before
+    /// `open` returns, and afterwards opens with the new key alone (and no
+    /// longer with the old one).
+    #[test]
+    fn key_rotation_rewrites_under_the_current_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway-store.json");
+        let old = storecrypt::test_key(0x11);
+        {
+            let store = try_open(path.clone(), Protection::encrypted(old.clone())).unwrap();
+            store
+                .insert("h1".into(), apns("a1"), CONTROLLER.into())
+                .unwrap();
+        }
+        // New key alone: refused, file untouched.
+        let before = std::fs::read(&path).unwrap();
+        assert!(try_open(path.clone(), Protection::encrypted(key())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let rotating =
+            Protection::from_parts(Some(key()), Some(old.clone()), false, false).unwrap();
+        let store = try_open(path.clone(), rotating).unwrap();
+        assert_eq!(store.writes(), 1, "rewritten under the new key in open");
+        assert_eq!(store.len(), 1);
+        drop(store);
+
+        assert_eq!(open(path.clone()).len(), 1, "opens with the new key alone");
+        assert!(
+            try_open(path, Protection::encrypted(old)).is_err(),
+            "the old key no longer opens it"
+        );
     }
 }

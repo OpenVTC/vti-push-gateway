@@ -28,7 +28,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -415,81 +415,11 @@ impl EgressError {
 }
 
 /// Whether `ip` is a publicly routable unicast address the gateway may connect
-/// to: [`affinidi_net_guard::is_globally_routable`], minus [`locally_blocked`].
+/// to: exactly [`affinidi_net_guard::is_globally_routable`], which (from 0.1.4)
+/// also refuses the deprecated 6to4 relay anycast prefix `192.88.99.0/24`
+/// directly or embedded in an IPv6 address, and IPv6 outside `2000::/3`.
 pub fn is_public_ip(ip: IpAddr) -> bool {
-    net_guard::is_globally_routable(ip) && !locally_blocked(ip)
-}
-
-/// Addresses the gateway refuses that `affinidi-net-guard` 0.1.3 classifies as
-/// globally routable: the deprecated 6to4 relay anycast prefix
-/// `192.88.99.0/24` (RFC 7526; IANA "globally reachable: false"), directly or
-/// embedded in an IPv6 address (mapped/compatible, NAT64 `64:ff9b::/96`, 6to4
-/// `2002::/16`). Remove once the shared crate covers it.
-fn locally_blocked(ip: IpAddr) -> bool {
-    let v4 = match ip {
-        IpAddr::V4(a) => Some(a),
-        IpAddr::V6(a) => {
-            let s = a.segments();
-            if let Some(v4) = a.to_ipv4() {
-                Some(v4)
-            } else if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-                Some(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])))
-            } else if s[0] == 0x2002 {
-                Some(Ipv4Addr::from((u32::from(s[1]) << 16) | u32::from(s[2])))
-            } else {
-                None
-            }
-        }
-    };
-    v4.is_some_and(|a| matches!(a.octets(), [192, 88, 99, _]))
-}
-
-/// The push clients' DNS resolver: the shared [`GuardedResolver`] (which
-/// fails the whole name if any answer is not globally routable, and returns
-/// exactly what it vetted), plus the [`locally_blocked`] gap. A thin wrapper
-/// only for that gap.
-#[derive(Clone, Debug)]
-pub struct PushResolver {
-    guard: GuardedResolver,
-}
-
-impl PushResolver {
-    /// A resolver vetting answers under `policy`.
-    pub fn new(policy: &EgressPolicy) -> Self {
-        Self {
-            guard: GuardedResolver::new(policy.net.clone()),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_inner(policy: &EgressPolicy, inner: Arc<dyn reqwest::dns::Resolve>) -> Self {
-        Self {
-            guard: GuardedResolver::new(policy.net.clone()).with_inner(inner),
-        }
-    }
-}
-
-impl reqwest::dns::Resolve for PushResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let guard = self.guard.clone();
-        Box::pin(async move {
-            let host = name.as_str().to_owned();
-            let addrs: Vec<SocketAddr> = guard.resolve(name).await?.collect();
-            if let Some(addr) = addrs
-                .iter()
-                .map(SocketAddr::ip)
-                .find(|ip| locally_blocked(*ip))
-            {
-                return Err(Box::new(net_guard::EgressError::BlockedAddress {
-                    host,
-                    addr,
-                    class: net_guard::classify(addr),
-                })
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
+    net_guard::is_globally_routable(ip)
 }
 
 /// The client configuration shared by every push sender: redirects disabled
@@ -497,12 +427,12 @@ impl reqwest::dns::Resolve for PushResolver {
 /// would bypass the resolver), https only, the [`GuardedResolver`], and
 /// bounded connect/total time.
 pub fn hardened_client_builder(policy: &EgressPolicy) -> reqwest::ClientBuilder {
-    client_builder_with_resolver(policy, PushResolver::new(policy))
+    client_builder_with_resolver(policy, GuardedResolver::new(policy.net.clone()))
 }
 
 fn client_builder_with_resolver(
     policy: &EgressPolicy,
-    resolver: PushResolver,
+    resolver: GuardedResolver,
 ) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -522,12 +452,23 @@ pub(crate) fn hardened_client_builder_with_inner(
     policy: &EgressPolicy,
     inner: Arc<dyn reqwest::dns::Resolve>,
 ) -> reqwest::ClientBuilder {
-    client_builder_with_resolver(policy, PushResolver::with_inner(policy, inner))
+    client_builder_with_resolver(policy, guarded_resolver_with_inner(policy, inner))
+}
+
+/// A [`GuardedResolver`] vetting answers under `policy`, looking names up with
+/// `inner` (a stub) instead of the system resolver.
+#[cfg(test)]
+fn guarded_resolver_with_inner(
+    policy: &EgressPolicy,
+    inner: Arc<dyn reqwest::dns::Resolve>,
+) -> GuardedResolver {
+    GuardedResolver::new(policy.net.clone()).with_inner(inner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
     use std::str::FromStr;
 
     #[test]
@@ -623,6 +564,33 @@ mod tests {
         );
     }
 
+    /// The deprecated 6to4 relay anycast prefix `192.88.99.0/24` is refused by
+    /// `affinidi-net-guard` itself (0.1.4 and later), directly and embedded in
+    /// IPv6, now that the gateway carries no local rule for it.
+    #[test]
+    fn six_to_four_relay_anycast_refused_by_net_guard() {
+        for ip in [
+            "192.88.99.0",
+            "192.88.99.1",
+            "192.88.99.255",
+            "::ffff:192.88.99.1",
+            "::192.88.99.1",
+            "2002:c058:6301::1",
+            "64:ff9b::c058:6301",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(
+                !net_guard::is_globally_routable(ip),
+                "{ip} must be non-public in affinidi-net-guard"
+            );
+            assert!(!is_public_ip(ip), "{ip} must be refused by the gateway");
+        }
+        // The neighbouring prefixes are untouched.
+        for ip in ["192.88.98.1", "192.88.100.1"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip} stays public");
+        }
+    }
+
     #[test]
     fn is_public_ip_table() {
         let blocked = [
@@ -638,6 +606,7 @@ mod tests {
             "192.0.0.1",
             "192.0.2.1",
             "192.88.99.1",
+            "192.88.99.255",
             "192.168.1.1",
             "198.18.0.1",
             "198.19.255.255",
@@ -657,6 +626,7 @@ mod tests {
             "2002:a9fe:a9fe::",
             "2002:7f00:1::1",
             "100::1",
+            "100:0:0:1::1",
             "2001::1",
             "2001:db8::1",
             "3fff::1",
@@ -665,6 +635,10 @@ mod tests {
             "fe80::1",
             "fec0::1",
             "ff02::1",
+            "4000::1",
+            "::ffff:192.88.99.1",
+            "2002:c058:6301::1",
+            "64:ff9b::c058:6301",
         ];
         let wrongly_public: Vec<_> = blocked
             .iter()
@@ -930,12 +904,15 @@ mod tests {
             "fe80::1",
             "::ffff:10.0.0.5",
             "64:ff9b::a9fe:a9fe",
-            // The local gap over affinidi-net-guard 0.1.3 (6to4 relay anycast).
+            // 6to4 relay anycast (RFC 7526), refused by affinidi-net-guard 0.1.4
+            // directly and embedded (6to4, v4-mapped, v4-compatible, NAT64).
             "192.88.99.1",
             "2002:c058:6301::1",
             "::ffff:192.88.99.1",
+            "::192.88.99.1",
+            "64:ff9b::c058:6301",
         ] {
-            let resolver = PushResolver::with_inner(&policy, Arc::new(StubDns::new(&[private])));
+            let resolver = guarded_resolver_with_inner(&policy, Arc::new(StubDns::new(&[private])));
             let res = resolver
                 .resolve(Name::from_str("fcm.googleapis.com").unwrap())
                 .await;
@@ -943,7 +920,7 @@ mod tests {
         }
         // A public answer is passed through.
         let resolver =
-            PushResolver::with_inner(&policy, Arc::new(StubDns::new(&["142.250.72.10"])));
+            guarded_resolver_with_inner(&policy, Arc::new(StubDns::new(&["142.250.72.10"])));
         assert!(
             resolver
                 .resolve(Name::from_str("fcm.googleapis.com").unwrap())
@@ -957,7 +934,7 @@ mod tests {
     #[tokio::test]
     async fn resolver_refuses_a_mixed_public_and_private_answer() {
         use reqwest::dns::{Name, Resolve};
-        let resolver = PushResolver::with_inner(
+        let resolver = guarded_resolver_with_inner(
             &EgressPolicy::default(),
             Arc::new(StubDns::new(&["142.250.72.10", "10.0.0.5"])),
         );

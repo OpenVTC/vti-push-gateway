@@ -473,9 +473,9 @@ Trust Task is pulled from the mediator.
   addresses, and has connect/total timeouts. Address classification, URL
   vetting and the DNS-pinning resolver are the shared `affinidi-net-guard`
   primitive (the same one the DID resolvers use); the gateway adds only the
-  push-specific rules (host allow-list, default port) and refuses the
-  deprecated 6to4 relay anycast range `192.88.99.0/24`, which that crate
-  currently admits. APNs device tokens must be hex and
+  push-specific rules (host allow-list, default port); from 0.1.4 that crate
+  also refuses the deprecated 6to4 relay anycast range `192.88.99.0/24`
+  (directly or embedded in IPv6). APNs device tokens must be hex and
   are re-checked before being placed in the request path. This closes the
   register-driven SSRF and redirect/timeout exposure (SEC-4045 PG-1 / PG-5 /
   PG-N2).

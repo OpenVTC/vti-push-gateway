@@ -26,8 +26,8 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use trust_tasks_rs::{
     DocumentDigest, InMemoryReplayGuard, RejectReason, ReplayGuard, ReplayVerdict,
@@ -58,7 +58,7 @@ pub struct ReplayRecord {
 }
 
 /// One record charged to a handle: (issuer, id, retained until).
-type HandleCharge = (String, String, Option<DateTime<Utc>>);
+type HandleCharge = (String, String, Option<SystemTime>);
 
 #[derive(Default)]
 struct Inner {
@@ -107,7 +107,7 @@ impl ReplayRecord {
         &self,
         issuer: &str,
         handle: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Arc<InMemoryReplayGuard>, RejectReason> {
         let mut inner = self.inner.lock().expect("replay record mutex");
         let mut total = 0;
@@ -151,7 +151,7 @@ impl ReplayRecord {
         Ok(guard)
     }
 
-    fn charge(&self, handle: &str, issuer: &str, id: &str, until: Option<DateTime<Utc>>) {
+    fn charge(&self, handle: &str, issuer: &str, id: &str, until: Option<SystemTime>) {
         let mut inner = self.inner.lock().expect("replay record mutex");
         inner.handles.entry(handle.to_string()).or_default().push((
             issuer.to_string(),
@@ -175,8 +175,8 @@ impl ReplayRecord {
         handle: &str,
         id: &str,
         digest: &DocumentDigest,
-        retain_until: Option<DateTime<Utc>>,
-        now: DateTime<Utc>,
+        retain_until: Option<SystemTime>,
+        now: SystemTime,
     ) -> Result<Admission, RejectReason> {
         let guard = self.partition(issuer, handle, now)?;
         match guard.claim(id, digest, retain_until, now).await {
@@ -259,8 +259,8 @@ mod tests {
     #[tokio::test]
     async fn a_handle_budget_is_shared_by_every_issuer_on_it() {
         let r = ReplayRecord::with_per_handle(100, 3, 1_000);
-        let now = Utc::now();
-        let until = Some(now + chrono::TimeDelta::minutes(5));
+        let now = SystemTime::now();
+        let until = Some(now + std::time::Duration::from_secs(300));
         for (i, issuer) in ["did:a", "did:b", "did:c"].into_iter().enumerate() {
             let id = i.to_string();
             assert_eq!(
@@ -285,8 +285,8 @@ mod tests {
     #[tokio::test]
     async fn at_the_soft_bound_only_issuers_over_their_share_are_refused() {
         let r = ReplayRecord::with_per_handle(1_000, 1_000, 10);
-        let now = Utc::now();
-        let until = Some(now + chrono::TimeDelta::minutes(5));
+        let now = SystemTime::now();
+        let until = Some(now + std::time::Duration::from_secs(300));
         for i in 0..10 {
             let id = i.to_string();
             assert_eq!(
@@ -322,8 +322,8 @@ mod tests {
     #[tokio::test]
     async fn keyed_by_issuer_and_id() {
         let r = ReplayRecord::default();
-        let now = Utc::now();
-        let until = Some(now + chrono::TimeDelta::minutes(5));
+        let now = SystemTime::now();
+        let until = Some(now + std::time::Duration::from_secs(300));
         assert_eq!(
             r.claim("did:a", "h", "x", &digest("x"), until, now).await,
             Ok(Admission::Fresh)
@@ -338,8 +338,8 @@ mod tests {
     #[tokio::test]
     async fn a_full_partition_refuses_instead_of_evicting() {
         let r = ReplayRecord::new(2, 100);
-        let now = Utc::now();
-        let until = Some(now + chrono::TimeDelta::minutes(5));
+        let now = SystemTime::now();
+        let until = Some(now + std::time::Duration::from_secs(300));
         for id in ["1", "2"] {
             assert_eq!(
                 r.claim("did:a", id, id, &digest(id), until, now).await,
@@ -362,8 +362,8 @@ mod tests {
     #[tokio::test]
     async fn a_released_claim_can_be_attempted_again() {
         let r = ReplayRecord::default();
-        let now = Utc::now();
-        let until = Some(now + chrono::TimeDelta::minutes(5));
+        let now = SystemTime::now();
+        let until = Some(now + std::time::Duration::from_secs(300));
         let d = digest("x");
         assert_eq!(
             r.claim("did:a", "h", "x", &d, until, now).await,

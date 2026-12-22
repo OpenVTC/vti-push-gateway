@@ -40,6 +40,8 @@
 //! document's recipient, so it accepts no authenticated document: it serves
 //! `push/register` only.
 
+use std::time::{Duration, SystemTime};
+
 use affinidi_did_common::scid::same_reference;
 use serde_json::Value;
 use trust_tasks_rs::{
@@ -119,7 +121,7 @@ pub fn acceptance_window() -> FreshnessPolicy {
 /// window accepts a document, so acceptance and record expiry never meet at
 /// the same instant and leave a moment in which a replay is both fresh and
 /// forgotten.
-const RETENTION_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(1);
+const RETENTION_MARGIN: Duration = Duration::from_secs(1);
 
 /// Check an authenticated document's time bounds and identifier
 /// (VTI-OPS-024, VTI-KEY-107) and work out how long its replay record must be
@@ -128,8 +130,8 @@ const RETENTION_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(1);
 fn check_window(
     doc: &TrustTask<Value>,
     gateway_did: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<(DocumentDigest, Option<chrono::DateTime<chrono::Utc>>), RejectReason> {
+    now: SystemTime,
+) -> Result<(DocumentDigest, Option<SystemTime>), RejectReason> {
     let policy = acceptance_window();
     doc.validate_freshness(now, &policy)?;
     // `validate_freshness` does not look at `expiresAt` once `issuedAt` is
@@ -152,9 +154,11 @@ fn check_window(
     // policy, so a producer's `expiresAt` can shorten this but never stretch it.
     let accept_until = doc
         .issued_at
+        .as_ref()
         .zip(policy.max_age)
-        .map(|(issued, age)| issued + age + policy.skew);
-    let retain_until = match (accept_until, doc.expires_at) {
+        .map(|(issued, age)| issued.system_time() + age + policy.skew);
+    let expires_at = doc.expires_at.as_ref().map(|t| t.system_time());
+    let retain_until = match (accept_until, expires_at) {
         (Some(a), Some(e)) => Some(a.min(e)),
         (a, e) => a.or(e),
     }
@@ -169,8 +173,8 @@ struct DocumentOnce<'a> {
     replay: &'a ReplayRecord,
     id: &'a str,
     digest: DocumentDigest,
-    retain_until: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
+    retain_until: Option<SystemTime>,
+    now: SystemTime,
 }
 
 #[async_trait::async_trait]
@@ -237,7 +241,7 @@ pub async fn receive_document(
         // effect (a fresh opaque handle, bounded by the registry caps).
         return dispatch_push(state, None, doc).await;
     };
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     let (digest, retain_until) = match check_window(doc, gateway_did, now) {
         Ok(v) => v,
         Err(reason) => return refuse(reason),
@@ -256,6 +260,11 @@ pub async fn receive_document(
 mod tests {
     use super::*;
 
+    /// RFC 3339 text for `t`, as a producer writes it.
+    fn rfc3339(t: SystemTime) -> String {
+        chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()
+    }
+
     fn doc(extra: Value) -> TrustTask<Value> {
         let mut d = serde_json::json!({
             "id": "urn:uuid:w", "type": "https://trusttasks.org/spec/push/wake/0.2",
@@ -271,28 +280,26 @@ mod tests {
     /// so there is no instant at which a replay is both fresh and forgotten.
     #[test]
     fn retention_ends_after_acceptance_does() {
-        let now = chrono::Utc::now();
-        let issued = now - chrono::TimeDelta::seconds(10);
-        let d = doc(serde_json::json!({ "issuedAt": issued.to_rfc3339() }));
+        let now = SystemTime::now();
+        let issued = now - Duration::from_secs(10);
+        let d = doc(serde_json::json!({ "issuedAt": rfc3339(issued) }));
         let (_, until) = check_window(&d, "did:web:gw.example", now).unwrap();
         let p = acceptance_window();
         let last_accepted = issued + p.max_age.unwrap() + p.skew;
         assert_eq!(until, Some(last_accepted + RETENTION_MARGIN));
         // A producer's `expiresAt` shortens it, still with the margin.
-        let exp = now + chrono::TimeDelta::seconds(5);
-        let d = doc(
-            serde_json::json!({ "issuedAt": issued.to_rfc3339(), "expiresAt": exp.to_rfc3339() }),
-        );
+        let exp = now + Duration::from_secs(5);
+        let d = doc(serde_json::json!({ "issuedAt": rfc3339(issued), "expiresAt": rfc3339(exp) }));
         let (_, until) = check_window(&d, "did:web:gw.example", now).unwrap();
         assert_eq!(until, Some(exp + RETENTION_MARGIN));
     }
 
     #[test]
     fn an_expired_document_fails_the_window() {
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
         let d = doc(serde_json::json!({
-            "issuedAt": (now - chrono::TimeDelta::seconds(30)).to_rfc3339(),
-            "expiresAt": (now - chrono::TimeDelta::seconds(20)).to_rfc3339(),
+            "issuedAt": rfc3339(now - Duration::from_secs(30)),
+            "expiresAt": rfc3339(now - Duration::from_secs(20)),
         }));
         assert!(matches!(
             check_window(&d, "did:web:gw.example", now),
@@ -303,6 +310,6 @@ mod tests {
     #[test]
     fn a_document_without_a_time_of_issue_fails_the_window() {
         let d = doc(serde_json::json!({}));
-        assert!(check_window(&d, "did:web:gw.example", chrono::Utc::now()).is_err());
+        assert!(check_window(&d, "did:web:gw.example", SystemTime::now()).is_err());
     }
 }

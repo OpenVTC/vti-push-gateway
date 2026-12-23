@@ -14,6 +14,7 @@ pub mod proof;
 pub mod relationships;
 pub mod replay;
 pub mod resolver;
+pub mod scid_sources;
 pub mod secretfile;
 pub mod sender;
 pub mod store;

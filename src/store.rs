@@ -42,14 +42,26 @@
 //!   under the write lock, which made the snapshot cost O(n) per anonymous
 //!   request. Mutations now set a dirty flag and a background flusher writes at
 //!   most once per interval, keeping temp-file + fsync + rename.
+//!
+//! ## did:scid version floors (VTI-KEY-162)
+//!
+//! The snapshot also carries the DID resolver's record — sources and latest
+//! verified version — of every `did:scid` identity a live handle names as its
+//! controller or on its allowlist, so a restart does not reset the floor below
+//! which the resolver refuses a log ([`crate::scid_sources`]). The records sit
+//! in the same sealed file as the handles that make them worth keeping: one
+//! is dropped when no live handle names its DID any more. A snapshot that
+//! cannot be read fails the open, floors included — the gateway never starts
+//! on an empty floor in place of one it could not read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use affinidi_did_common::scid::{same_reference, strip_scid_src};
+use affinidi_did_resolver_cache_sdk::network_resolvers::ScidSourceRecord;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -89,6 +101,79 @@ pub struct HandleRecord {
     /// handle that *was* provisioned has a non-empty allowlist and survives.
     #[serde(default)]
     pub created_at: u64,
+}
+
+/// The snapshot format that carries did:scid floors. A snapshot written before
+/// it is the bare handle map, which still loads (with no floors).
+const SNAPSHOT_FORMAT: u32 = 2;
+
+/// The largest serialised did:scid source record kept. A record holds a DID,
+/// at most `ScidSourceBook::MAX_SOURCES` sources and one version, so a
+/// genuine one is far smaller.
+pub const MAX_SCID_RECORD_BYTES: usize = 4096;
+
+/// The on-disk snapshot, read side.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotIn {
+    format: u32,
+    handles: HashMap<String, HandleRecord>,
+    #[serde(default, rename = "scidSources")]
+    scid_sources: Vec<ScidSourceRecord>,
+}
+
+/// The on-disk snapshot, write side.
+#[derive(Serialize)]
+struct SnapshotOut<'a> {
+    format: u32,
+    handles: &'a HashMap<String, HandleRecord>,
+    #[serde(rename = "scidSources")]
+    scid_sources: Vec<&'a ScidSourceRecord>,
+}
+
+/// Parse a snapshot: the current format, or the legacy bare handle map.
+fn parse_snapshot(
+    plain: &[u8],
+) -> Result<(HashMap<String, HandleRecord>, Vec<ScidSourceRecord>), serde_json::Error> {
+    match serde_json::from_slice::<SnapshotIn>(plain) {
+        Ok(snap) if snap.format == SNAPSHOT_FORMAT => Ok((snap.handles, snap.scid_sources)),
+        Ok(snap) => Err(serde::de::Error::custom(format!(
+            "unknown snapshot format {}",
+            snap.format
+        ))),
+        Err(current) => serde_json::from_slice::<HashMap<String, HandleRecord>>(plain)
+            .map(|handles| (handles, Vec::new()))
+            .map_err(|_| current),
+    }
+}
+
+/// The resolver's key for a did:scid DID: the DID without `src` or fragment.
+fn scid_key(did: &str) -> Option<String> {
+    let did = strip_scid_src(did);
+    let did = did.split('#').next().unwrap_or(&did);
+    did.starts_with("did:scid:").then(|| did.to_string())
+}
+
+/// Whether a did:scid record is one the store may keep.
+fn scid_record_ok(record: &ScidSourceRecord) -> Result<(), &'static str> {
+    if scid_key(&record.did).as_deref() != Some(record.did.as_str()) {
+        return Err("not a bare did:scid DID");
+    }
+    match serde_json::to_vec(record) {
+        Ok(json) if json.len() <= MAX_SCID_RECORD_BYTES => Ok(()),
+        Ok(_) => Err("record too large"),
+        Err(_) => Err("record does not serialise"),
+    }
+}
+
+/// Every did:scid identity the live handles authorise: controllers and
+/// allowlisted triggers, by resolver key.
+fn referenced_scids(handles: &HashMap<String, HandleRecord>) -> HashSet<String> {
+    handles
+        .values()
+        .flat_map(|r| std::iter::once(&r.controller_vta_did).chain(&r.allowed_triggers))
+        .filter_map(|d| scid_key(d))
+        .collect()
 }
 
 /// Bounds on the registry. Anonymous callers can reach every one of these.
@@ -210,6 +295,9 @@ fn token_digest(registration: &PushRegistration) -> String {
 
 pub struct Store {
     state: RwLock<State>,
+    /// The resolver's did:scid records for identities the handles authorise
+    /// (VTI-KEY-162), keyed by bare DID. Durable stores only.
+    scid: RwLock<HashMap<String, ScidSourceRecord>>,
     /// JSON snapshot path; `None` = in-memory only (no durability).
     path: Option<PathBuf>,
     /// Snapshot encryption key; `None` writes cleartext, which only
@@ -227,6 +315,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             state: RwLock::new(State::default()),
+            scid: RwLock::new(HashMap::new()),
             path: None,
             key: None,
             limits: StoreLimits::default(),
@@ -267,6 +356,7 @@ impl Store {
     pub fn with_limits(limits: StoreLimits) -> Self {
         Self {
             state: RwLock::new(State::default()),
+            scid: RwLock::new(HashMap::new()),
             path: None,
             key: None,
             limits,
@@ -317,16 +407,14 @@ impl Store {
         let snap = storecrypt::Snapshot::HandleRegistry;
         let loaded = storecrypt::load(&path, protection, snap)?;
         let rewrite = loaded.rewrite;
-        let mut handles: HashMap<String, HandleRecord> = match loaded.plaintext {
-            None => HashMap::new(),
-            Some(plain) if loaded.was_cleartext => {
-                serde_json::from_slice(&plain).unwrap_or_else(|e| {
-                    tracing::error!(error = %e, path = %path.display(),
+        let (mut handles, scid_records) = match loaded.plaintext {
+            None => (HashMap::new(), Vec::new()),
+            Some(plain) if loaded.was_cleartext => parse_snapshot(&plain).unwrap_or_else(|e| {
+                tracing::error!(error = %e, path = %path.display(),
                         "gateway store snapshot is unparseable; starting empty");
-                    HashMap::new()
-                })
-            }
-            Some(plain) => serde_json::from_slice(&plain).map_err(|e| {
+                (HashMap::new(), Vec::new())
+            }),
+            Some(plain) => parse_snapshot(&plain).map_err(|e| {
                 format!(
                     "gateway store snapshot {} authenticated but does not parse: {e}",
                     path.display()
@@ -365,7 +453,23 @@ impl Store {
                  registrations are refused until it drains"
             );
         }
-        tracing::info!(handles = handles.len(), path = %path.display(),
+        // Floors for identities no loaded handle names are not kept; a record
+        // the store would not have written is dropped, loudly.
+        let referenced = referenced_scids(&handles);
+        let mut scid = HashMap::new();
+        for record in scid_records {
+            match scid_record_ok(&record) {
+                Err(reason) => tracing::warn!(
+                    reason,
+                    "dropping stored did:scid source record that fails validation"
+                ),
+                Ok(()) if referenced.contains(&record.did) => {
+                    scid.insert(record.did.clone(), record);
+                }
+                Ok(()) => {}
+            }
+        }
+        tracing::info!(handles = handles.len(), scid_floors = scid.len(), path = %path.display(),
             "gateway store loaded from snapshot");
         let mut state = State {
             handles,
@@ -374,6 +478,7 @@ impl Store {
         state.reindex();
         let store = Self {
             state: RwLock::new(state),
+            scid: RwLock::new(scid),
             path: Some(path),
             key: protection.key().cloned(),
             limits,
@@ -431,7 +536,16 @@ impl Store {
         let path = self.path.as_ref().expect("checked above");
         let json = {
             let state = self.state.read().unwrap();
-            match serde_json::to_vec(&state.handles) {
+            // Only floors a live handle still needs are written (and kept).
+            let referenced = referenced_scids(&state.handles);
+            let mut scid = self.scid.write().unwrap();
+            scid.retain(|did, _| referenced.contains(did));
+            let snapshot = SnapshotOut {
+                format: SNAPSHOT_FORMAT,
+                handles: &state.handles,
+                scid_sources: scid.values().collect(),
+            };
+            match serde_json::to_vec(&snapshot) {
                 Ok(j) => Zeroizing::new(j),
                 Err(e) => {
                     tracing::error!(error = %e, "serialize gateway store snapshot");
@@ -468,6 +582,53 @@ impl Store {
                 false
             }
         }
+    }
+
+    /// The did:scid records held, for seeding the resolver at startup
+    /// ([`crate::scid_sources::seed`]).
+    pub fn scid_sources(&self) -> Vec<ScidSourceRecord> {
+        self.scid.read().unwrap().values().cloned().collect()
+    }
+
+    /// Keep the resolver's records for every did:scid identity a live handle
+    /// names (VTI-KEY-162). A record for any other DID, or one that fails
+    /// validation, is ignored. A record's version never lowers the one held.
+    /// Returns how many records changed. A no-op for an in-memory store, which
+    /// keeps no handles across a restart either.
+    pub fn remember_scid_sources(&self, records: &[ScidSourceRecord]) -> usize {
+        if self.path.is_none() || records.is_empty() {
+            return 0;
+        }
+        let referenced = referenced_scids(&self.state.read().unwrap().handles);
+        let mut changed = 0;
+        {
+            let mut scid = self.scid.write().unwrap();
+            for record in records {
+                if !referenced.contains(&record.did) {
+                    continue;
+                }
+                if let Err(reason) = scid_record_ok(record) {
+                    tracing::warn!(reason, "did:scid source record not persisted");
+                    continue;
+                }
+                let mut merged = record.clone();
+                if let Some(held) = scid.get(&record.did) {
+                    let held_number = held.version.as_ref().map(|v| v.number);
+                    if held_number > merged.version.as_ref().map(|v| v.number) {
+                        merged.version = held.version.clone();
+                    }
+                    if *held == merged {
+                        continue;
+                    }
+                }
+                scid.insert(merged.did.clone(), merged);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.mark_dirty();
+        }
+        changed
     }
 
     /// Record a freshly-issued handle, subject to the caps. Allowlist starts

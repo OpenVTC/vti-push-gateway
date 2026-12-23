@@ -390,6 +390,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await
             .map_err(|e| format!("build proof DID resolver: {e}"))?,
     );
+    // did:scid version floors (VTI-KEY-162): seed what the store kept before any
+    // request is served, so a restart does not reset what the resolver refuses,
+    // then keep the store up to date as the resolver verifies newer versions.
+    vti_push_gateway::scid_sources::seed(&store, &resolver)
+        .map_err(|e| format!("did:scid version floors: {e}"))?;
+    let scid_shutdown = CancellationToken::new();
+    let _scid_writer =
+        vti_push_gateway::scid_sources::persist(store.clone(), &resolver, scid_shutdown.clone());
     let proofs = vti_push_gateway::proof::ProofVerifier::new(resolver.clone());
     if identity.is_none() {
         tracing::warn!(
@@ -557,6 +565,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // durable even if the change landed inside the final flush window.
     maintenance.cancel();
     didcomm_shutdown.cancel();
+    scid_shutdown.cancel();
     store.flush();
     if let Some(relationships) = &tsp_relationships {
         relationships.backend().flush();

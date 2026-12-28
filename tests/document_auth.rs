@@ -374,6 +374,126 @@ async fn assertion_method_proof_is_refused() {
     assert_eq!(error_code(&resp), "proofInvalid", "{resp}");
 }
 
+/// An issuer whose DID document lists an Ed25519 and an ML-DSA-65 key, with the
+/// state of a gateway that has resolved it.
+async fn hybrid_party() -> (AppState, String, Secret, Secret) {
+    const DID: &str = "did:webvh:scid:hybrid-vta.example";
+    let secrets = [
+        ("key-1", Secret::generate_ed25519(None, Some(&[21; 32]))),
+        ("key-2", Secret::generate_ml_dsa_65(None, Some(&[22; 32]))),
+    ]
+    .map(|(name, mut secret)| {
+        secret.id = format!("{DID}#{name}");
+        secret
+    });
+    let methods: Vec<Value> = secrets
+        .iter()
+        .map(|s| {
+            json!({ "id": s.id, "type": "Multikey", "controller": DID,
+                    "publicKeyMultibase": s.get_public_keymultibase().unwrap() })
+        })
+        .collect();
+    let document = json!({ "id": DID, "verificationMethod": methods,
+        "authentication": [secrets[0].id, secrets[1].id] });
+    let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .expect("resolver");
+    client
+        .add_did_document(DID, serde_json::from_value(document).unwrap())
+        .await;
+    let mut st = test_state().await;
+    st.proofs = ProofVerifier::new(Arc::new(client));
+    let [ed25519, ml_dsa] = secrets;
+    (st, DID.into(), ed25519, ml_dsa)
+}
+
+/// `doc` with a proof by each of `keys`, as a set.
+async fn sign_set(mut doc: Value, keys: &[&Secret]) -> Value {
+    let mut proofs = Vec::new();
+    for key in keys {
+        let options = SignOptions::new().with_proof_purpose("authentication");
+        let proof = DataIntegrityProof::sign(&doc, *key, options).await.unwrap();
+        proofs.push(serde_json::to_value(&proof).unwrap());
+    }
+    doc["proof"] = json!(proofs);
+    doc
+}
+
+/// A service with an Ed25519 and an ML-DSA key signs with both. The set
+/// provisions a handle, and so does either proof alone.
+#[tokio::test]
+async fn a_proof_set_by_the_issuers_own_keys_is_accepted() {
+    let (st, did, ed25519, ml_dsa) = hybrid_party().await;
+    let handle = register(&st, &did).await;
+    for keys in [
+        vec![&ed25519, &ml_dsa],
+        vec![&ml_dsa, &ed25519],
+        vec![&ed25519],
+        vec![&ml_dsa],
+    ] {
+        let prov = sign_set(provision_doc(&did, &handle, &did), &keys).await;
+        let resp = send(&st, Some(&did), &prov).await;
+        assert!(is_success(&resp), "{} member(s): {resp}", keys.len());
+    }
+    let mut single = sign_set(provision_doc(&did, &handle, &did), &[&ml_dsa]).await;
+    single["proof"] = single["proof"][0].clone();
+    let resp = send(&st, Some(&did), &single).await;
+    assert!(is_success(&resp), "not in an array: {resp}");
+}
+
+/// One member that does not hold refuses the document, wherever it stands.
+#[tokio::test]
+async fn a_proof_set_is_refused_for_any_member_that_does_not_hold() {
+    let (st, did, ed25519, ml_dsa) = hybrid_party().await;
+    let handle = register(&st, &did).await;
+    let prov = provision_doc(&did, &handle, &did);
+    let good = sign_set(prov.clone(), &[&ed25519, &ml_dsa]).await;
+    let (first, second) = (good["proof"][0].clone(), good["proof"][1].clone());
+
+    let stranger = Party::new();
+    let foreign = stranger.sign(prov.clone()).await["proof"].clone();
+    let mut other_document = prov.clone();
+    other_document["payload"]["policy"] = json!({ "allowedTriggers": [] });
+    let stale = sign_set(other_document, &[&ml_dsa]).await["proof"][0].clone();
+    let attestation = {
+        let options = SignOptions::new().with_proof_purpose("assertionMethod");
+        let proof = DataIntegrityProof::sign(&prov, &ml_dsa, options).await;
+        serde_json::to_value(proof.unwrap()).unwrap()
+    };
+    let mut chained = second.clone();
+    chained["previousProof"] = json!("urn:uuid:first");
+
+    for proofs in [
+        json!([first, foreign]),
+        json!([foreign, first]),
+        json!([first, stale]),
+        json!([stale, first]),
+        json!([first, attestation]),
+        json!([first, chained]),
+        json!([first, second, first, second, first]),
+    ] {
+        let mut doc = prov.clone();
+        doc["proof"] = proofs;
+        let resp = send(&st, Some(&did), &doc).await;
+        assert_eq!(
+            error_code(&resp),
+            "proofInvalid",
+            "{}: {resp}",
+            doc["proof"]
+        );
+    }
+    // These do not parse as a document, so there is nothing to answer.
+    for proofs in [json!([]), json!([first, "not a proof"])] {
+        let mut doc = prov.clone();
+        doc["proof"] = proofs;
+        let resp = intake::receive(&st, Some(&did), &doc).await;
+        assert!(!resp.as_ref().is_some_and(is_success), "{resp:?}");
+    }
+    // None of them counted as this document's one delivery.
+    let resp = send(&st, Some(&did), &good).await;
+    assert!(is_success(&resp), "{resp}");
+}
+
 /// Without a challenge, the recipient is part of what binds the proof, so a
 /// signed document must name one (VTI-KEY-107).
 #[tokio::test]

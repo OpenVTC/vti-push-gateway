@@ -68,11 +68,14 @@ affinidi-tdk = { version = "0.61", features = ["tsp"] }
 # `{"type": …/envelope, "document": …}` payload the rest of the stack sends.
 trust-tasks-tsp = { version = "0.50", default-features = false }
 affinidi-secrets-resolver = "0.7"
-# Data Integrity (`eddsa-jcs-2022`) verification of the proof a `push/provision`
+# Data Integrity (`eddsa-jcs-2022`, and with `ml-dsa` the `mldsa*-jcs-2024`
+# suites a hybrid service signs with beside it) verification of the proof a `push/provision`
 # or `push/wake` document carries, on every transport — the caller is the
 # document issuer that proof establishes, not the transport's sender
 # (src/proof.rs). Also signs the `test-wake*` helpers' documents.
-affinidi-data-integrity = "0.11"
+affinidi-data-integrity = { version = "0.11", features = ["ml-dsa"] }
+# Decodes the Multikey of a proof's verification method (src/proof.rs).
+affinidi-encoding = "0.2"
 # The acceptance window for a document's `issuedAt` and the retention of the
 # replay record are `SystemTime`; chrono reads the RFC 3339 times in a DID
 # document's verification methods (src/proof.rs) and writes them in tests.

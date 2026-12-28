@@ -130,8 +130,8 @@ Success returns a `…#response` Trust Task document; failure returns a
 The same on every transport. `register` is unauthenticated (the handle is
 opaque and useless until the device's VTA provisions a trigger). For
 `provision` and `wake` the caller signs the Trust Task document itself with its
-**operational** key: an `eddsa-jcs-2022` Data Integrity proof with
-`proofPurpose: authentication` (VTI-KEY-106 — these are the caller's own
+**operational** key: an `eddsa-jcs-2022` (or ML-DSA, `mldsa*-jcs-2024`) Data
+Integrity proof with `proofPurpose: authentication` (VTI-KEY-106 — these are the caller's own
 messages, not attestations, so an `assertionMethod` proof is refused). This is
 how the VTA sends them. The caller is the document's `issuer`, and only when:
 
@@ -141,6 +141,10 @@ how the VTA sends them. The caller is the document's `issuer`, and only when:
   expired (checked through trust-tasks-proof's `ProofPurposeResolver` /
   `PurposeBound`);
 - the signature verifies over the document without its `proof`.
+
+A caller whose DID lists a key of each kind sends a proof by each, as an array
+in `proof` (a proof set, Trust Tasks SPEC §4.7.4). Every member must meet all of
+the above; at most four are accepted.
 
 No transport-level identity authorises anything: HTTP headers carry none (the
 old `X-TT-Did` / `X-TT-Signature` body signature is gone), and a DIDComm

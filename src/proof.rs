@@ -1,6 +1,6 @@
 //! Document-level authentication for `push/provision` and `push/wake`, on
-//! every transport: an `eddsa-jcs-2022` Data Integrity proof on the Trust Task
-//! document, bound to the document's `issuer`.
+//! every transport: a Data Integrity proof on the Trust Task document, or a
+//! set of them, bound to the document's `issuer`.
 //!
 //! These are a service's own operational messages, not attestations, so the
 //! proof is made with the issuer's **operational** key and carries
@@ -21,8 +21,9 @@
 //! in order:
 //!
 //! 1. the document carries a string `issuer` and a `proof`;
-//! 2. the proof is `eddsa-jcs-2022` with `proofPurpose: authentication`
-//!    (parsed as a [`ProofPurpose`]; any other purpose is refused);
+//! 2. the proof is of an accepted suite ([`ACCEPTED_SUITES`]: Ed25519 or
+//!    ML-DSA over JCS) with `proofPurpose: authentication` (parsed as
+//!    a [`ProofPurpose`]; any other purpose is refused);
 //! 3. the DID part of `proof.verificationMethod` **is** the `issuer` (exact
 //!    string equality, no normalisation);
 //! 4. the issuer's DID document lists that verification method, the method's
@@ -31,6 +32,15 @@
 //!    agreement or for attestations does not authenticate its messages;
 //! 5. the signature verifies over the document with `proof` removed, against
 //!    the key from step 4.
+//!
+//! A `proof` that is an array is a proof set (Trust Tasks SPEC §4.7.4): a
+//! service whose DID lists an Ed25519 and an ML-DSA key sends one proof by
+//! each. Every member must pass steps 2 to 5, over the document with the whole
+//! `proof` removed; one that does not refuses the document. A set holds one to
+//! [`MAX_PROOF_SET`] members, none of them chained to another
+//! (`previousProof`). Its members do not sign one another, so a document that
+//! arrives with a single proof may once have had two; the gateway publishes no
+//! post-quantum posture of its own and accepts it.
 //!
 //! Steps 4 and 5 run through trust-tasks-proof's [`PurposeBound`]: the
 //! gateway's [`IssuerKeys`] is a [`ProofPurposeResolver`], so the key is only
@@ -49,6 +59,7 @@ use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use affinidi_data_integrity::{DataIntegrityError, DataIntegrityProof, ResolvedKey, VerifyOptions};
 use affinidi_did_common::scid::{same_reference, strip_scid_src};
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use affinidi_encoding::{Codec, decode_multikey_checked};
 use affinidi_secrets_resolver::secrets::KeyType;
 use async_trait::async_trait;
 use serde_json::Value;
@@ -58,8 +69,17 @@ use trust_tasks_proof::affinidi::{ProofPurpose, ProofPurposeResolver, PurposeBou
 /// issuer's own operational messages, not attestations.
 pub const PROOF_PURPOSE: ProofPurpose = ProofPurpose::Authentication;
 
-/// Ed25519 public-key multicodec prefix (`0xed 0x01`).
-const ED25519_MULTICODEC: [u8; 2] = [0xed, 0x01];
+/// The cryptosuites accepted on a `push/*` document.
+pub const ACCEPTED_SUITES: [CryptoSuite; 4] = [
+    CryptoSuite::EddsaJcs2022,
+    CryptoSuite::MlDsa44Jcs2024,
+    CryptoSuite::MlDsa65Jcs2024,
+    CryptoSuite::MlDsa87Jcs2024,
+];
+
+/// The most members a proof set may have. A service signs with one key per
+/// algorithm; each member costs the gateway a signature check.
+pub const MAX_PROOF_SET: usize = 4;
 
 /// Why a document's proof did not establish its issuer.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -98,7 +118,8 @@ impl ProofVerifier {
         raw.get("proof").is_some_and(|p| !p.is_null())
     }
 
-    /// Verify `raw`'s Data Integrity proof and return the issuer DID it proves.
+    /// Verify `raw`'s Data Integrity proof, or every member of its proof set,
+    /// and return the issuer DID it proves.
     /// See the module docs for the checks, in order.
     pub async fn verify_issuer(&self, raw: &Value) -> Result<String, ProofError> {
         let proof_value = match raw.get("proof") {
@@ -111,10 +132,48 @@ impl ProofVerifier {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid("document carries a proof but no issuer to bind it to"))?;
 
-        let proof: DataIntegrityProof = serde_json::from_value(proof_value.clone())
+        let members = match proof_value {
+            Value::Array(members) => members.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        if members.is_empty() || members.len() > MAX_PROOF_SET {
+            return Err(invalid(format!(
+                "a proof set must have one to {MAX_PROOF_SET} members"
+            )));
+        }
+
+        let mut unsigned = raw.clone();
+        if let Some(obj) = unsigned.as_object_mut() {
+            obj.remove("proof");
+        }
+        for member in members {
+            self.verify_member(member, issuer, &unsigned).await?;
+        }
+        // The issuer's identity: a did:scid issuer may present its DID with a
+        // `?src=` locator so the gateway can resolve it, but it is known by
+        // the bare DID (VTI-KEY-160).
+        Ok(strip_scid_src(issuer).into_owned())
+    }
+}
+
+impl ProofVerifier {
+    /// Steps 2 to 5 for one proof of `issuer`'s over `unsigned`, the document
+    /// without its `proof`.
+    async fn verify_member(
+        &self,
+        member: &Value,
+        issuer: &str,
+        unsigned: &Value,
+    ) -> Result<(), ProofError> {
+        if member.get("previousProof").is_some_and(|p| !p.is_null()) {
+            return Err(invalid("a proof may not be chained to another"));
+        }
+        let proof: DataIntegrityProof = serde_json::from_value(member.clone())
             .map_err(|_| invalid("proof is not a Data Integrity proof"))?;
-        if proof.cryptosuite != CryptoSuite::EddsaJcs2022 {
-            return Err(invalid("proof cryptosuite must be eddsa-jcs-2022"));
+        if !ACCEPTED_SUITES.contains(&proof.cryptosuite) {
+            return Err(invalid(
+                "proof cryptosuite must be eddsa-jcs-2022 or an mldsa*-jcs-2024 suite",
+            ));
         }
         match ProofPurpose::parse(&proof.proof_purpose) {
             Ok(PROOF_PURPOSE) => {}
@@ -133,15 +192,11 @@ impl ProofVerifier {
             ));
         }
 
-        let mut unsigned = raw.clone();
-        if let Some(obj) = unsigned.as_object_mut() {
-            obj.remove("proof");
-        }
         proof
             .verify(
-                &unsigned,
+                unsigned,
                 &PurposeBound::new(&self.keys, PROOF_PURPOSE),
-                VerifyOptions::new().with_allowed_suites(vec![CryptoSuite::EddsaJcs2022]),
+                VerifyOptions::new().with_allowed_suites(ACCEPTED_SUITES.to_vec()),
             )
             .await
             .map_err(|e| {
@@ -153,10 +208,7 @@ impl ProofVerifier {
                     _ => invalid("proof signature does not verify"),
                 }
             })?;
-        // The issuer's identity: a did:scid issuer may present its DID with a
-        // `?src=` locator so the gateway can resolve it, but it is known by
-        // the bare DID (VTI-KEY-160).
-        Ok(strip_scid_src(issuer).into_owned())
+        Ok(())
     }
 }
 
@@ -308,15 +360,21 @@ pub(crate) fn key_for_purpose_in(
         .get("publicKeyMultibase")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("verificationMethod carries no publicKeyMultibase"))?;
-    let raw = multibase
-        .strip_prefix('z')
-        .and_then(|b58| bs58::decode(b58).into_vec().ok())
-        .ok_or_else(|| invalid("verificationMethod key is not base58btc multibase"))?;
-    let key = raw
-        .strip_prefix(&ED25519_MULTICODEC[..])
-        .filter(|k| k.len() == 32)
-        .ok_or_else(|| invalid("verificationMethod key is not an Ed25519 key"))?;
-    Ok(ResolvedKey::new(KeyType::Ed25519, key.to_vec()))
+    // Checks the length of the key against the type it names.
+    let (codec, key) = decode_multikey_checked(multibase)
+        .map_err(|_| invalid("verificationMethod key is not a Multikey"))?;
+    let key_type = match codec {
+        Codec::Ed25519Pub => KeyType::Ed25519,
+        Codec::MlDsa44Pub => KeyType::MlDsa44,
+        Codec::MlDsa65Pub => KeyType::MlDsa65,
+        Codec::MlDsa87Pub => KeyType::MlDsa87,
+        _ => {
+            return Err(invalid(
+                "verificationMethod key is not an Ed25519 or ML-DSA key",
+            ));
+        }
+    };
+    Ok(ResolvedKey::new(key_type, key))
 }
 
 /// Resolve a possibly-relative DID URL (`#key-0`) against `did`.

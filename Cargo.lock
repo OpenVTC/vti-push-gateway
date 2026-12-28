@@ -4844,6 +4844,7 @@ dependencies = [
  "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-did-webs",
+ "affinidi-encoding",
  "affinidi-messaging-didcomm-service",
  "affinidi-net-guard",
  "affinidi-secrets-resolver",

@@ -142,6 +142,11 @@ how the VTA sends them. The caller is the document's `issuer`, and only when:
   `PurposeBound`);
 - the signature verifies over the document without its `proof`.
 
+A key the caller has just added may be missing from the gateway's cached copy of
+its DID document. Before such a document is refused, the DID document is fetched
+once more, at most once in `GATEWAY_DID_REFRESH_INTERVAL_SECS` (default 30) for
+one DID. If that fails, the cached copy stays in use and the document is refused.
+
 A caller whose DID lists a key of each kind sends a proof by each, as an array
 in `proof` (a proof set, Trust Tasks SPEC §4.7.4). Every member must meet all of
 the above; at most four are accepted.
@@ -340,6 +345,10 @@ cargo run
 # GATEWAY_DID_NETWORK_TIMEOUT_MS=10000  per-resolution timeout (SDK default 5000)
 # GATEWAY_DID_RESOLVER_URL=wss://…      resolve via a remote resolver service
 #                       instead of locally (unset = local resolution)
+# GATEWAY_DID_REFRESH_INTERVAL_SECS=30  when a provision or wake is signed with
+#                       a key the cached DID doc does not list, the doc is
+#                       fetched once more before it is refused: at most once
+#                       in this time for one DID (at least 1)
 # GATEWAY_DID_ALLOW_PRIVATE_HOSTS=1     let did:web/did:webvh/did:scid/did:webs reach
 #                       non-public hosts (loopback, RFC 1918, link-local).
 #                       Default off: a DID names the host its document is

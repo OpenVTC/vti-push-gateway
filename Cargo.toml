@@ -43,7 +43,10 @@ trust-tasks-rs = { version = "0.48", default-features = false }
 # The proof-purpose contract for a document's Data Integrity proof:
 # `ProofPurposeResolver` releases a key only for the relationship the proof
 # declares, and `PurposeBound` applies it when verifying (src/proof.rs).
-trust-tasks-proof = "0.50"
+# 0.51.1 is the first with `ProofPurposeResolver::refresh`. It is on trust-tasks-rs
+# 0.49, so until affinidi-messaging-sdk moves there the graph holds a second copy of
+# both crates. No trust-tasks-rs type of this one crosses into the gateway.
+trust-tasks-proof = "0.51.1"
 # Response document ids (urn:uuid).
 uuid = { version = "1", features = ["v4"] }
 # DIDComm server transport (the preferred transport). Mirrors vta-service:

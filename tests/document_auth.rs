@@ -9,10 +9,18 @@
 //! the authenticated sender VID), DIDComm's handoff and `POST /trust-tasks` —
 //! and expect the same answers. Parties are `did:key`s, which resolve offline.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+use affinidi_did_common::DID;
+use affinidi_did_resolver_cache_sdk::{
+    AsyncResolver, DIDCacheClient, MethodName, Resolution, ResolverError,
+    config::DIDCacheConfigBuilder,
+};
 use affinidi_secrets_resolver::secrets::Secret;
 use ed25519_dalek::SigningKey;
 use rand::Rng;
@@ -28,7 +36,8 @@ use vti_push_gateway::controllers::ControllerPolicy;
 use vti_push_gateway::egress::EgressPolicy;
 use vti_push_gateway::intake;
 use vti_push_gateway::limits::Limits;
-use vti_push_gateway::proof::ProofVerifier;
+use vti_push_gateway::proof::{ProofError, ProofVerifier};
+use vti_push_gateway::resolver::ResolverTuning;
 use vti_push_gateway::sender::{EchoSender, PushSender};
 use vti_push_gateway::store::Store;
 use vti_push_gateway::tsp;
@@ -1185,4 +1194,287 @@ async fn a_gateway_without_a_did_accepts_no_signed_document() {
     let mut reg = register_doc(&vta.did, 7);
     reg.as_object_mut().unwrap().remove("recipient");
     assert!(is_success(&send(&st, None, &reg).await));
+}
+
+// ─── A key the cached DID document does not list ────────────────────────────
+
+const VTA_DID: &str = "did:web:vta.example";
+/// How often one DID's document may be fetched again in these tests, and how
+/// long one fetch may take.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(7);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The host of [`VTA_DID`]'s document. Counts what is fetched from it.
+#[derive(Clone, Default)]
+struct DidHost {
+    /// `None` while the host is down.
+    document: Arc<Mutex<Option<Value>>>,
+    fetches: Arc<AtomicUsize>,
+    delay: Arc<Mutex<Duration>>,
+}
+
+impl AsyncResolver for DidHost {
+    fn name(&self) -> &str {
+        "DidHost"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _did: &'a DID,
+    ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        let document = self.document.lock().unwrap().clone();
+        let delay = *self.delay.lock().unwrap();
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Some(match document {
+                Some(document) => Ok(serde_json::from_value(document).expect("a DID document")),
+                None => Err(ResolverError::ResolutionFailed("the host is down".into())),
+            })
+        })
+    }
+}
+
+impl DidHost {
+    fn publish(&self, document: Value) {
+        *self.document.lock().unwrap() = Some(document);
+    }
+
+    fn fetches(&self) -> usize {
+        self.fetches.load(Ordering::SeqCst)
+    }
+
+    /// A gateway that has this host's current document in its cache, and a
+    /// handle controlled by [`VTA_DID`].
+    async fn gateway(&self) -> (AppState, String) {
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("resolver");
+        client.set_resolver(MethodName::Web, Box::new(self.clone()));
+        client.resolve(VTA_DID).await.expect("the first document");
+        assert_eq!(self.fetches(), 1);
+        let tuning = ResolverTuning {
+            refresh_interval_secs: REFRESH_INTERVAL.as_secs() as u32,
+            network_timeout_ms: FETCH_TIMEOUT.as_millis() as u32,
+            ..ResolverTuning::default()
+        };
+        let mut st = test_state().await;
+        st.proofs = ProofVerifier::with_tuning(Arc::new(client), &tuning);
+        let handle = register(&st, VTA_DID).await;
+        (st, handle)
+    }
+}
+
+fn vta_key(name: &str) -> Secret {
+    let seed = [name.as_bytes()[0]; 32];
+    Secret::generate_ed25519(Some(&format!("{VTA_DID}#{name}")), Some(&seed))
+}
+
+/// [`VTA_DID`]'s document with `keys`, of which `operational` are listed under
+/// `authentication`.
+fn vta_document(keys: &[&str], operational: &[&str]) -> Value {
+    let id = |name: &&str| format!("{VTA_DID}#{name}");
+    json!({
+        "id": VTA_DID,
+        "verificationMethod": keys.iter().map(|name| json!({
+            "id": id(name), "type": "Multikey", "controller": VTA_DID,
+            "publicKeyMultibase": vta_key(name).get_public_keymultibase().unwrap(),
+        })).collect::<Vec<_>>(),
+        "authentication": operational.iter().map(id).collect::<Vec<_>>(),
+    })
+}
+
+/// A provision of `handle` signed by [`VTA_DID`] with each of `keys`.
+async fn vta_provision(handle: &str, keys: &[&str]) -> Value {
+    let keys: Vec<Secret> = keys.iter().map(|name| vta_key(name)).collect();
+    sign_set(
+        provision_doc(VTA_DID, handle, VTA_DID),
+        &keys.iter().collect::<Vec<_>>(),
+    )
+    .await
+}
+
+/// Refused for its proof. The answer does not say why.
+fn is_refused(resp: &Value) -> bool {
+    error_code(resp) == "proofInvalid"
+}
+
+/// `doc` is refused for the reason an unlisted method always was, without the
+/// marker trust-tasks-proof uses to ask for a new document.
+async fn assert_unlisted(st: &AppState, doc: &Value) {
+    assert_eq!(
+        st.proofs.verify_issuer(doc).await,
+        Err(ProofError::Invalid(
+            "issuer DID document does not list the proof's verificationMethod".into()
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_key_added_after_the_document_was_cached_is_accepted_on_every_transport() {
+    for t in TRANSPORTS {
+        let host = DidHost::default();
+        host.publish(vta_document(&["old"], &["old"]));
+        let (st, handle) = host.gateway().await;
+        host.publish(vta_document(&["old", "new"], &["old", "new"]));
+
+        for key in ["old", "new", "new", "old"] {
+            let resp = send_via(&st, t, VTA_DID, &vta_provision(&handle, &[key]).await).await;
+            assert!(is_success(&resp), "{t:?}, {key}: {resp}");
+        }
+        assert_eq!(host.fetches(), 2, "{t:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_given_its_role_after_the_document_was_cached_is_accepted() {
+    let host = DidHost::default();
+    host.publish(vta_document(&["old", "kept"], &["old"]));
+    let (st, handle) = host.gateway().await;
+    let prov = vta_provision(&handle, &["kept"]).await;
+    host.publish(vta_document(&["old", "kept"], &["old", "kept"]));
+    let resp = send(&st, None, &prov).await;
+    assert!(is_success(&resp), "{resp}");
+    assert_eq!(host.fetches(), 2);
+}
+
+/// Documents naming made-up keys, on all transports, together and one after
+/// another, cause one fetch an interval, and the issuer is served meanwhile.
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_unknown_keys_causes_one_fetch_an_interval() {
+    let host = DidHost::default();
+    host.publish(vta_document(&["old"], &["old"]));
+    let (st, handle) = host.gateway().await;
+
+    for round in 1..=3 {
+        let mut flood = tokio::task::JoinSet::new();
+        for n in 0..60 {
+            let (st, handle) = (st.clone(), handle.clone());
+            flood.spawn(async move {
+                let doc = vta_provision(&handle, &[&format!("{n}-made-up")]).await;
+                send_via(&st, TRANSPORTS[n % 3], VTA_DID, &doc).await
+            });
+        }
+        while let Some(resp) = flood.join_next().await {
+            let resp = resp.unwrap();
+            assert!(is_refused(&resp), "{resp}");
+        }
+        for _ in 0..5 {
+            let resp = send(&st, None, &vta_provision(&handle, &["x"]).await).await;
+            assert!(is_refused(&resp), "{resp}");
+        }
+        let resp = send(&st, None, &vta_provision(&handle, &["old"]).await).await;
+        assert!(is_success(&resp), "{resp}");
+        assert_eq!(host.fetches(), 1 + round);
+        tokio::time::advance(REFRESH_INTERVAL).await;
+    }
+}
+
+/// While the host is down, a new key is refused as it always was and the
+/// cached document serves the others. The key is accepted once it is back.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_is_down_leaves_the_cached_document_in_use() {
+    let host = DidHost::default();
+    host.publish(vta_document(&["old"], &["old"]));
+    let (st, handle) = host.gateway().await;
+    *host.document.lock().unwrap() = None;
+
+    for _ in 0..3 {
+        let resp = send(&st, None, &vta_provision(&handle, &["new"]).await).await;
+        assert!(is_refused(&resp), "{resp}");
+        let resp = send(&st, None, &vta_provision(&handle, &["old"]).await).await;
+        assert!(is_success(&resp), "{resp}");
+    }
+    assert_unlisted(&st, &vta_provision(&handle, &["new"]).await).await;
+    assert_eq!(host.fetches(), 2);
+
+    host.publish(vta_document(&["old", "new"], &["old", "new"]));
+    tokio::time::advance(REFRESH_INTERVAL).await;
+    let resp = send(&st, None, &vta_provision(&handle, &["new"]).await).await;
+    assert!(is_success(&resp), "{resp}");
+    assert_eq!(host.fetches(), 3);
+}
+
+/// A host that does not answer holds up only documents with a key the cached
+/// copy lacks, and those no longer than the resolver's timeout.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_does_not_answer_holds_up_no_other_document() {
+    let host = DidHost::default();
+    host.publish(vta_document(&["old"], &["old"]));
+    let (st, handle) = host.gateway().await;
+    *host.delay.lock().unwrap() = Duration::from_secs(3600);
+    let (unknown, known) = (
+        vta_provision(&handle, &["made-up"]).await,
+        vta_provision(&handle, &["old"]).await,
+    );
+
+    let start = tokio::time::Instant::now();
+    let refused = async {
+        let resp = send(&st, None, &unknown).await;
+        assert!(is_refused(&resp), "{resp}");
+        start.elapsed()
+    };
+    let accepted = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(host.fetches(), 2, "the fetch is running");
+        let resp = send(&st, None, &known).await;
+        assert!(is_success(&resp), "{resp}");
+        start.elapsed()
+    };
+    let (refused, accepted) = tokio::join!(refused, accepted);
+    assert!(accepted < FETCH_TIMEOUT, "{accepted:?}");
+    assert!(
+        refused >= FETCH_TIMEOUT && refused < FETCH_TIMEOUT * 2,
+        "{refused:?}"
+    );
+
+    let start = tokio::time::Instant::now();
+    let resp = send(&st, None, &vta_provision(&handle, &["made-up"]).await).await;
+    assert!(is_refused(&resp), "{resp}");
+    assert!(start.elapsed() < FETCH_TIMEOUT, "{:?}", start.elapsed());
+    assert_eq!(host.fetches(), 2);
+}
+
+/// Once the new document is there, it alone decides: a key it dropped or
+/// revoked is refused, alone and beside one it lists.
+#[tokio::test]
+async fn a_key_the_new_document_dropped_or_revoked_is_refused() {
+    let mut revoked = vta_document(&["old", "new"], &["old", "new"]);
+    revoked["verificationMethod"][0]["revoked"] = json!("2026-01-01T00:00:00Z");
+    for document in [vta_document(&["new"], &["new"]), revoked] {
+        let host = DidHost::default();
+        host.publish(vta_document(&["old"], &["old"]));
+        let (st, handle) = host.gateway().await;
+        host.publish(document);
+
+        for keys in [&["old", "new"][..], &["old"]] {
+            let resp = send(&st, None, &vta_provision(&handle, keys).await).await;
+            assert_eq!(error_code(&resp), "proofInvalid", "{keys:?}: {resp}");
+        }
+        let resp = send(&st, None, &vta_provision(&handle, &["new"]).await).await;
+        assert!(is_success(&resp), "{resp}");
+        assert_eq!(host.fetches(), 2);
+    }
+}
+
+/// What a newer document cannot mend causes no fetch.
+#[tokio::test]
+async fn a_revoked_key_or_a_bad_signature_causes_no_fetch() {
+    let host = DidHost::default();
+    let mut document = vta_document(&["old", "gone"], &["old"]);
+    document["verificationMethod"][1]["revoked"] = json!("2026-01-01T00:00:00Z");
+    host.publish(document);
+    let (st, handle) = host.gateway().await;
+
+    let revoked = vta_provision(&handle, &["gone"]).await;
+    let mut tampered = vta_provision(&handle, &["old"]).await;
+    tampered["payload"]["policy"]["allowedTriggers"] = json!([]);
+    // Nor beside an unknown key: the document is refused either way.
+    let mut both = vta_provision(&handle, &["made-up", "old"]).await;
+    both["payload"]["policy"]["allowedTriggers"] = json!([]);
+    for doc in [revoked, tampered, both] {
+        let resp = send(&st, None, &doc).await;
+        assert_eq!(error_code(&resp), "proofInvalid", "{resp}");
+    }
+    assert_eq!(host.fetches(), 1);
 }

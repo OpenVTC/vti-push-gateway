@@ -46,6 +46,16 @@
 //! gateway's [`IssuerKeys`] is a [`ProofPurposeResolver`], so the key is only
 //! released for the relationship the proof declares.
 //!
+//! The resolver's cached DID document may be older than a key the issuer has
+//! added, or given its role, since. So before a document is refused only because
+//! the cached copy does not list a proof's method (step 4), the DID document is
+//! fetched once more, past the cache, and every proof is checked against the new
+//! one. Anyone can name a method that does not exist, so that happens at most
+//! once an interval for one DID
+//! ([`ResolverTuning::refresh_interval_secs`]), for all requests and transports
+//! together, and a fetch that fails leaves the cached document in place. A
+//! revoked or expired method, a bad signature or any other fault causes none.
+//!
 //! Verification runs over the raw JSON body, not a typed round-trip, so it is
 //! faithful to what the issuer signed, unknown members included.
 //!
@@ -54,6 +64,7 @@
 //! `push/wake` requires it to be on the handle's trigger allowlist.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use affinidi_data_integrity::{DataIntegrityError, DataIntegrityProof, ResolvedKey, VerifyOptions};
@@ -63,7 +74,12 @@ use affinidi_encoding::{Codec, decode_multikey_checked};
 use affinidi_secrets_resolver::secrets::KeyType;
 use async_trait::async_trait;
 use serde_json::Value;
-use trust_tasks_proof::affinidi::{ProofPurpose, ProofPurposeResolver, PurposeBound};
+use trust_tasks_proof::affinidi::{
+    CachedDidResolver, ProofPurpose, ProofPurposeResolver, PurposeBound,
+    is_verification_method_not_listed, verification_method_not_listed,
+};
+
+use crate::resolver::ResolverTuning;
 
 /// The only proof purpose accepted on a `push/*` document: these are the
 /// issuer's own operational messages, not attestations.
@@ -96,8 +112,34 @@ fn invalid(reason: impl Into<String>) -> ProofError {
     ProofError::Invalid(reason.into())
 }
 
+/// Why one proof was refused.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    error: ProofError,
+    /// All that is wrong is that the DID document does not list the proof's
+    /// method for its purpose: a newer document may.
+    not_listed: bool,
+}
+
+impl From<ProofError> for Refusal {
+    fn from(error: ProofError) -> Self {
+        Self {
+            error,
+            not_listed: false,
+        }
+    }
+}
+
+fn not_listed(reason: impl Into<String>) -> Refusal {
+    Refusal {
+        error: invalid(reason),
+        not_listed: true,
+    }
+}
+
 /// Resolves the DID documents a proof names and verifies the proof against
-/// them. Cheap to clone; share one per process.
+/// them. Cheap to clone; share one per process: its clones share the limit on
+/// how often one DID's document is fetched again.
 #[derive(Clone)]
 pub struct ProofVerifier {
     keys: IssuerKeys,
@@ -107,9 +149,22 @@ impl ProofVerifier {
     /// Wrap a configured DID resolver. It should be built with the gateway's
     /// host policy (see [`crate::resolver`]), since the DIDs it resolves are
     /// chosen by whoever sends the gateway a document.
+    ///
+    /// Documents are fetched again as [`ResolverTuning::default`] says; see
+    /// [`Self::with_tuning`].
     pub fn new(client: Arc<DIDCacheClient>) -> Self {
+        Self::with_tuning(client, &ResolverTuning::default())
+    }
+
+    /// [`Self::new`], with `tuning` for fetching a document again past the
+    /// cache: how often for one DID, for how long, and from which hosts.
+    pub fn with_tuning(client: Arc<DIDCacheClient>, tuning: &ResolverTuning) -> Self {
+        let again = CachedDidResolver::new(client.clone())
+            .with_timeout(Duration::from_millis(tuning.network_timeout_ms.into()))
+            .allow_private_hosts(tuning.allow_private_did_hosts)
+            .with_refresh(Duration::from_secs(tuning.refresh_interval_secs.into()));
         Self {
-            keys: IssuerKeys { client },
+            keys: IssuerKeys { client, again },
         }
     }
 
@@ -146,8 +201,16 @@ impl ProofVerifier {
         if let Some(obj) = unsigned.as_object_mut() {
             obj.remove("proof");
         }
-        for member in members {
-            self.verify_member(member, issuer, &unsigned).await?;
+        if let Err(refused) = self.verify_members(members, issuer, &unsigned).await {
+            // Every member's method is the issuer's (step 3).
+            if !refused.not_listed || !self.keys.refresh(issuer).await {
+                return Err(refused.error);
+            }
+            // All of them again: the new document may have dropped a key that
+            // another member was just verified with.
+            self.verify_members(members, issuer, &unsigned)
+                .await
+                .map_err(|refused| refused.error)?;
         }
         // The issuer's identity: a did:scid issuer may present its DID with a
         // `?src=` locator so the gateway can resolve it, but it is known by
@@ -157,6 +220,27 @@ impl ProofVerifier {
 }
 
 impl ProofVerifier {
+    /// Every proof of the document. A fault that a newer DID document cannot
+    /// mend is reported before one it may.
+    async fn verify_members(
+        &self,
+        members: &[Value],
+        issuer: &str,
+        unsigned: &Value,
+    ) -> Result<(), Refusal> {
+        let mut unlisted = None;
+        for member in members {
+            match self.verify_member(member, issuer, unsigned).await {
+                Ok(()) => {}
+                Err(refused) if refused.not_listed => {
+                    unlisted.get_or_insert(refused);
+                }
+                Err(refused) => return Err(refused),
+            }
+        }
+        unlisted.map_or(Ok(()), Err)
+    }
+
     /// Steps 2 to 5 for one proof of `issuer`'s over `unsigned`, the document
     /// without its `proof`.
     async fn verify_member(
@@ -164,20 +248,21 @@ impl ProofVerifier {
         member: &Value,
         issuer: &str,
         unsigned: &Value,
-    ) -> Result<(), ProofError> {
+    ) -> Result<(), Refusal> {
         if member.get("previousProof").is_some_and(|p| !p.is_null()) {
-            return Err(invalid("a proof may not be chained to another"));
+            return Err(invalid("a proof may not be chained to another").into());
         }
         let proof: DataIntegrityProof = serde_json::from_value(member.clone())
             .map_err(|_| invalid("proof is not a Data Integrity proof"))?;
         if !ACCEPTED_SUITES.contains(&proof.cryptosuite) {
             return Err(invalid(
                 "proof cryptosuite must be eddsa-jcs-2022 or an mldsa*-jcs-2024 suite",
-            ));
+            )
+            .into());
         }
         match ProofPurpose::parse(&proof.proof_purpose) {
             Ok(PROOF_PURPOSE) => {}
-            _ => return Err(invalid("proof purpose must be authentication")),
+            _ => return Err(invalid("proof purpose must be authentication").into()),
         }
 
         let vm = proof.verification_method.as_str();
@@ -189,7 +274,8 @@ impl ProofVerifier {
         if vm_did != issuer || fragment.is_empty() {
             return Err(invalid(
                 "proof verificationMethod is not controlled by the document issuer",
-            ));
+            )
+            .into());
         }
 
         proof
@@ -201,14 +287,25 @@ impl ProofVerifier {
             .await
             .map_err(|e| {
                 tracing::debug!(error = %e, issuer, "push/* proof failed to verify");
+                let marked = is_verification_method_not_listed(&e);
                 match e {
+                    DataIntegrityError::Resolver(reason) if marked => not_listed(unmarked(&reason)),
                     // The key lookup's own reason says what was wrong with the
                     // issuer's key; anything else is the signature.
-                    DataIntegrityError::Resolver(reason) => ProofError::Invalid(reason),
-                    _ => invalid("proof signature does not verify"),
+                    DataIntegrityError::Resolver(reason) => invalid(reason).into(),
+                    _ => invalid("proof signature does not verify").into(),
                 }
             })?;
         Ok(())
+    }
+}
+
+/// The reason in a [`verification_method_not_listed`] error, without the marker
+/// trust-tasks-proof puts before it.
+fn unmarked(reason: &str) -> &str {
+    match verification_method_not_listed("") {
+        DataIntegrityError::Resolver(marker) => reason.strip_prefix(&marker).unwrap_or(reason),
+        _ => reason,
     }
 }
 
@@ -218,6 +315,8 @@ impl ProofVerifier {
 #[derive(Clone)]
 pub struct IssuerKeys {
     client: Arc<DIDCacheClient>,
+    /// Over the same client: fetches a document again, and holds the limit.
+    again: CachedDidResolver,
 }
 
 #[async_trait]
@@ -238,7 +337,24 @@ impl ProofPurposeResolver for IssuerKeys {
         let doc = serde_json::to_value(&resolved.doc)
             .map_err(|_| refuse(invalid("issuer DID document did not serialise")))?;
         check_document_size(&doc).map_err(refuse)?;
-        key_for_purpose_in(&doc, did, vm, purpose, chrono::Utc::now()).map_err(refuse)
+        key_for_purpose_in(&doc, did, vm, purpose, chrono::Utc::now()).map_err(|refused| {
+            // A document that was just fetched is not behind.
+            if refused.not_listed && resolved.cache_hit {
+                verification_method_not_listed(refused.error)
+            } else {
+                refuse(refused.error)
+            }
+        })
+    }
+
+    async fn refresh(&self, did: &str) -> bool {
+        let found = self.again.refresh(did).await;
+        tracing::debug!(
+            issuer = did,
+            found,
+            "a push/* proof names a method the cached DID document does not list"
+        );
+        found
     }
 }
 
@@ -270,7 +386,7 @@ pub(crate) fn authentication_key_in(
     vm: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ResolvedKey, ProofError> {
-    key_for_purpose_in(doc, issuer, vm, PROOF_PURPOSE, now)
+    key_for_purpose_in(doc, issuer, vm, PROOF_PURPOSE, now).map_err(|refused| refused.error)
 }
 
 /// Step 4 for any signing `purpose`: the relationship the purpose names is the
@@ -281,7 +397,7 @@ pub(crate) fn key_for_purpose_in(
     vm: &str,
     purpose: ProofPurpose,
     now: chrono::DateTime<chrono::Utc>,
-) -> Result<ResolvedKey, ProofError> {
+) -> Result<ResolvedKey, Refusal> {
     let relationship = purpose.as_str();
     // A did:scid issuer's document lists itself, and its keys, under the bare
     // DID, while `issuer` and `vm` may carry the `?src=` locator it was
@@ -291,7 +407,7 @@ pub(crate) fn key_for_purpose_in(
         .and_then(Value::as_str)
         .is_some_and(|id| same_reference(id, issuer))
     {
-        return Err(invalid("resolved DID document is not the issuer's"));
+        return Err(invalid("resolved DID document is not the issuer's").into());
     }
     let same_vm = |id: &str| same_reference(&absolute(issuer, id), vm);
 
@@ -311,7 +427,7 @@ pub(crate) fn key_for_purpose_in(
         )
         .find(|m| m.get("id").and_then(Value::as_str).is_some_and(same_vm))
         .ok_or_else(|| {
-            invalid("issuer DID document does not list the proof's verificationMethod")
+            not_listed("issuer DID document does not list the proof's verificationMethod")
         })?;
 
     if !method
@@ -319,16 +435,16 @@ pub(crate) fn key_for_purpose_in(
         .and_then(Value::as_str)
         .is_some_and(|controller| same_reference(controller, issuer))
     {
-        return Err(invalid(
-            "the proof's verificationMethod is not controlled by the issuer",
-        ));
+        return Err(
+            invalid("the proof's verificationMethod is not controlled by the issuer").into(),
+        );
     }
 
     // A revoked method signs nothing, whenever it was revoked; an expired one
     // signs nothing once `expires` has passed. A value that does not parse is
     // treated as the restrictive reading.
     if method.get("revoked").is_some_and(|v| !v.is_null()) {
-        return Err(invalid("the proof's verificationMethod is revoked"));
+        return Err(invalid("the proof's verificationMethod is revoked").into());
     }
     if let Some(expires) = method.get("expires").filter(|v| !v.is_null()) {
         let still_valid = expires
@@ -336,7 +452,7 @@ pub(crate) fn key_for_purpose_in(
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
             .is_some_and(|t| t > now);
         if !still_valid {
-            return Err(invalid("the proof's verificationMethod has expired"));
+            return Err(invalid("the proof's verificationMethod has expired").into());
         }
     }
 
@@ -351,7 +467,7 @@ pub(crate) fn key_for_purpose_in(
             _ => false,
         });
     if !is_listed {
-        return Err(ProofError::Invalid(format!(
+        return Err(not_listed(format!(
             "the proof's verificationMethod is not an {relationship} method of the issuer"
         )));
     }
@@ -369,9 +485,7 @@ pub(crate) fn key_for_purpose_in(
         Codec::MlDsa65Pub => KeyType::MlDsa65,
         Codec::MlDsa87Pub => KeyType::MlDsa87,
         _ => {
-            return Err(invalid(
-                "verificationMethod key is not an Ed25519 or ML-DSA key",
-            ));
+            return Err(invalid("verificationMethod key is not an Ed25519 or ML-DSA key").into());
         }
     };
     Ok(ResolvedKey::new(key_type, key))

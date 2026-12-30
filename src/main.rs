@@ -398,7 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let scid_shutdown = CancellationToken::new();
     let _scid_writer =
         vti_push_gateway::scid_sources::persist(store.clone(), &resolver, scid_shutdown.clone());
-    let proofs = vti_push_gateway::proof::ProofVerifier::new(resolver.clone());
+    let proofs = vti_push_gateway::proof::ProofVerifier::with_tuning(resolver.clone(), &tuning);
     if identity.is_none() {
         tracing::warn!(
             "no GATEWAY_IDENTITY_FILE — the gateway has no DID for a document to be \

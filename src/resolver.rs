@@ -33,6 +33,9 @@
 //! - `GATEWAY_DID_NETWORK_TIMEOUT_MS` — per-resolution timeout (default 10000)
 //! - `GATEWAY_DID_RESOLVER_URL`     — resolve via a remote resolver service
 //!   (`ws[s]://…`) instead of locally; unset = local resolution.
+//! - `GATEWAY_DID_REFRESH_INTERVAL_SECS` — how long one DID's document is not
+//!   fetched again past the cache after a `push/*` proof named a key the cached
+//!   copy does not list (default 30, at least 1; see [`crate::proof`])
 //! - `GATEWAY_DID_ALLOW_PRIVATE_HOSTS` — allow did:web/did:webvh/did:scid/did:webs
 //!   resolution to non-public hosts (default off). For local stacks only.
 
@@ -54,6 +57,11 @@ pub struct ResolverTuning {
     /// Whether did:web/did:webvh/did:scid/did:webs resolution may contact non-public hosts.
     /// `false` (the default) is [`HostPolicy::PublicOnly`].
     pub allow_private_did_hosts: bool,
+    /// How long the document of one DID is not fetched again past the cache
+    /// for a `push/*` proof by a key the cached copy does not list. A sender
+    /// that names keys which do not exist can keep a new one unknown this
+    /// long. 0 is taken as 1.
+    pub refresh_interval_secs: u32,
 }
 
 impl Default for ResolverTuning {
@@ -70,6 +78,7 @@ impl Default for ResolverTuning {
             // refused, because inbound DIDComm senders choose the DIDs the
             // gateway resolves.
             allow_private_did_hosts: false,
+            refresh_interval_secs: 30,
         }
     }
 }
@@ -88,6 +97,10 @@ impl ResolverTuning {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
             allow_private_did_hosts: env_flag(ENV_ALLOW_PRIVATE_DID_HOSTS),
+            refresh_interval_secs: env_u32(
+                "GATEWAY_DID_REFRESH_INTERVAL_SECS",
+                d.refresh_interval_secs,
+            ),
         }
     }
 
@@ -131,7 +144,8 @@ impl ResolverTuning {
     /// One-line summary for the startup log.
     pub fn summary(&self) -> String {
         format!(
-            "cache_capacity={} cache_ttl={}s network_timeout={}ms resolver={} did_hosts={}",
+            "cache_capacity={} cache_ttl={}s network_timeout={}ms resolver={} did_hosts={} \
+             refresh_interval={}s",
             self.cache_capacity,
             self.cache_ttl_secs,
             self.network_timeout_ms,
@@ -140,7 +154,8 @@ impl ResolverTuning {
                 "private-allowed"
             } else {
                 "public-only"
-            }
+            },
+            self.refresh_interval_secs.max(1)
         )
     }
 }

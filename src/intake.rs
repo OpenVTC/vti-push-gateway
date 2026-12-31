@@ -143,6 +143,10 @@ pub fn acceptance_window() -> FreshnessPolicy {
 /// forgotten.
 const RETENTION_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(1);
 
+/// The longest document identifier accepted, in bytes: the replay record keeps
+/// it. The bound of the Trust Tasks library from 0.48 on.
+const MAX_DOCUMENT_ID_LEN: usize = 256;
+
 /// Check an authenticated document's time bounds and identifier
 /// (VTI-OPS-024, VTI-KEY-107) and work out how long its replay record must be
 /// kept. Nothing is claimed here — that happens only once the caller is
@@ -161,6 +165,11 @@ fn check_window(
     if doc.id.is_empty() {
         return Err(RejectReason::MalformedRequest {
             reason: "document carries no identifier".into(),
+        });
+    }
+    if doc.id.len() > MAX_DOCUMENT_ID_LEN {
+        return Err(RejectReason::MalformedRequest {
+            reason: format!("document identifier is over {MAX_DOCUMENT_ID_LEN} bytes"),
         });
     }
     let digest = document_digest(doc).map_err(|_| RejectReason::MalformedRequest {
@@ -320,6 +329,21 @@ mod tests {
             check_window(&d, "did:web:gw.example", now),
             Err(RejectReason::Expired { .. })
         ));
+    }
+
+    #[test]
+    fn an_identifier_that_is_too_long_is_refused() {
+        let now = chrono::Utc::now();
+        for (len, accepted) in [
+            (MAX_DOCUMENT_ID_LEN, true),
+            (MAX_DOCUMENT_ID_LEN + 1, false),
+        ] {
+            let d = doc(serde_json::json!({
+                "id": "x".repeat(len), "issuedAt": now.to_rfc3339(),
+            }));
+            let checked = check_window(&d, "did:web:gw.example", now);
+            assert_eq!(checked.is_ok(), accepted, "{len}");
+        }
     }
 
     #[test]

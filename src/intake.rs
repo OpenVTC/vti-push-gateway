@@ -40,15 +40,28 @@
 //! document's recipient, so it accepts no authenticated document: it serves
 //! `push/register` only.
 
-use affinidi_did_common::scid::same_reference;
+use affinidi_did_common::scid::{same_reference, scid_src, strip_scid_src};
 use serde_json::Value;
 use trust_tasks_rs::{
     ConsistencyError, DocumentDigest, FreshnessPolicy, RejectReason, TrustTask, document_digest,
 };
 
 use crate::api::{AdmitOnce, AppState, dispatch_push, dispatch_push_once, reject_value};
-use crate::proof::ProofError;
+use crate::proof::{ProofError, ProofVerifier};
 use crate::replay::{Admission, ReplayRecord};
+
+/// Whether the gateway has a reason to look `issuer` up for `body`: the
+/// operator listed it as a controller, or the handle `body` names has it as its
+/// controller or trigger. A `?src=` locator says where a did:scid is fetched
+/// from and is not part of the DID, so one that no transport proved
+/// (`proven`) comes from a host the gateway has no reason to ask.
+fn knows(state: &AppState, body: &Value, issuer: &str, proven: bool) -> bool {
+    if !proven && scid_src(issuer).is_some() {
+        return false;
+    }
+    let handle = body.pointer("/payload/handle").and_then(Value::as_str);
+    state.controllers.lists(issuer) || handle.is_some_and(|h| state.store.names(h, issuer))
+}
 
 /// Establish who issued a `push/*` document.
 ///
@@ -72,6 +85,28 @@ pub async fn authenticate(
             expected: gateway_did.unwrap_or(&state.gateway_addr).to_string(),
         });
     }
+    // Before the proof is read, which looks up the issuer's document.
+    if let Some(from) = transport_sender
+        && ProofVerifier::has_proof(body)
+        && let Some(issuer) = body.get("issuer").and_then(Value::as_str)
+    {
+        let from_did = from.split('#').next().unwrap_or(from);
+        // A did:scid may carry its `?src=` locator on either side.
+        if !same_reference(from_did, issuer) {
+            return Err(RejectReason::IdentityMismatch(
+                ConsistencyError::IssuerMismatch {
+                    in_band: strip_scid_src(issuer).into_owned(),
+                    transport: from_did.to_string(),
+                },
+            ));
+        }
+    }
+    let Some(_look_up) = state.proofs.look_up_for(body, |issuer| {
+        knows(state, body, issuer, transport_sender.is_some())
+    }) else {
+        tracing::debug!("too many documents by unknown issuers at once; refusing one");
+        return Err(RejectReason::Unavailable { retry_after: None });
+    };
     let issuer = match state.proofs.verify_issuer(body).await {
         Ok(issuer) => issuer,
         Err(ProofError::Missing) => return Ok(None),
@@ -89,19 +124,6 @@ pub async fn authenticate(
         return Err(RejectReason::MalformedRequest {
             reason: "a document authenticated by its proof must name its recipient".into(),
         });
-    }
-    if let Some(from) = transport_sender {
-        let from_did = from.split('#').next().unwrap_or(from);
-        // `issuer` is the bare identity; a did:scid transport sender may still
-        // carry its `?src=` locator.
-        if !same_reference(from_did, &issuer) {
-            return Err(RejectReason::IdentityMismatch(
-                ConsistencyError::IssuerMismatch {
-                    in_band: issuer,
-                    transport: from_did.to_string(),
-                },
-            ));
-        }
     }
     Ok(Some(issuer))
 }

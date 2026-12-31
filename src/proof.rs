@@ -52,6 +52,7 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_secrets_resolver::secrets::KeyType;
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use trust_tasks_proof::affinidi::{ProofPurpose, ProofPurposeResolver, PurposeBound};
 
 /// The only proof purpose accepted on a `push/*` document: these are the
@@ -60,6 +61,11 @@ pub const PROOF_PURPOSE: ProofPurpose = ProofPurpose::Authentication;
 
 /// Ed25519 public-key multicodec prefix (`0xed 0x01`).
 const ED25519_MULTICODEC: [u8; 2] = [0xed, 0x01];
+
+/// Documents by issuers the gateway does not know that are verified at once,
+/// on all transports together. Most of the messaging service's handlers stay
+/// free for issuers it does know.
+pub const MAX_UNKNOWN_ISSUERS: usize = 16;
 
 /// Why a document's proof did not establish its issuer.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -81,7 +87,12 @@ fn invalid(reason: impl Into<String>) -> ProofError {
 #[derive(Clone)]
 pub struct ProofVerifier {
     keys: IssuerKeys,
+    /// One permit per document by an issuer the gateway does not know.
+    unknown: Arc<Semaphore>,
 }
+
+/// Leave to verify one document ([`ProofVerifier::look_up_for`]).
+pub struct LookUp(#[allow(dead_code)] Option<OwnedSemaphorePermit>);
 
 impl ProofVerifier {
     /// Wrap a configured DID resolver. It should be built with the gateway's
@@ -90,7 +101,24 @@ impl ProofVerifier {
     pub fn new(client: Arc<DIDCacheClient>) -> Self {
         Self {
             keys: IssuerKeys { client },
+            unknown: Arc::new(Semaphore::new(MAX_UNKNOWN_ISSUERS)),
         }
+    }
+
+    /// The permit to hold while `raw` is verified, or `None` when too many
+    /// documents by unknown issuers are. One whose issuer is `known`, or whose
+    /// DID carries its keys, needs none.
+    pub fn look_up_for(&self, raw: &Value, known: impl Fn(&str) -> bool) -> Option<LookUp> {
+        let issuer = raw.get("issuer").and_then(Value::as_str);
+        let free = !Self::has_proof(raw)
+            || issuer.is_none_or(|i| {
+                i.starts_with("did:key:") || i.starts_with("did:peer:") || known(i)
+            });
+        if free {
+            return Some(LookUp(None));
+        }
+        let permit = Arc::clone(&self.unknown).try_acquire_owned().ok()?;
+        Some(LookUp(Some(permit)))
     }
 
     /// Whether `raw` carries a `proof` member.

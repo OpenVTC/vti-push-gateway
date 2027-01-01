@@ -52,6 +52,7 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_secrets_resolver::secrets::KeyType;
 use async_trait::async_trait;
 use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use trust_tasks_proof::affinidi::{ProofPurpose, ProofPurposeResolver, PurposeBound};
 
 /// The only proof purpose accepted on a `push/*` document: these are the
@@ -60,6 +61,14 @@ pub const PROOF_PURPOSE: ProofPurpose = ProofPurpose::Authentication;
 
 /// Ed25519 public-key multicodec prefix (`0xed 0x01`).
 const ED25519_MULTICODEC: [u8; 2] = [0xed, 0x01];
+
+/// The longest `publicKeyMultibase` that is decoded. An Ed25519 key has 48 characters.
+const MAX_KEY_CHARS: usize = 64;
+
+/// Documents by issuers the gateway does not know that are verified at once,
+/// on all transports together. Most of the messaging service's handlers stay
+/// free for issuers it does know.
+pub const MAX_UNKNOWN_ISSUERS: usize = 16;
 
 /// Why a document's proof did not establish its issuer.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -81,7 +90,12 @@ fn invalid(reason: impl Into<String>) -> ProofError {
 #[derive(Clone)]
 pub struct ProofVerifier {
     keys: IssuerKeys,
+    /// One permit per document by an issuer the gateway does not know.
+    unknown: Arc<Semaphore>,
 }
+
+/// Leave to verify one document ([`ProofVerifier::look_up_for`]).
+pub struct LookUp(#[allow(dead_code)] Option<OwnedSemaphorePermit>);
 
 impl ProofVerifier {
     /// Wrap a configured DID resolver. It should be built with the gateway's
@@ -90,7 +104,24 @@ impl ProofVerifier {
     pub fn new(client: Arc<DIDCacheClient>) -> Self {
         Self {
             keys: IssuerKeys { client },
+            unknown: Arc::new(Semaphore::new(MAX_UNKNOWN_ISSUERS)),
         }
+    }
+
+    /// The permit to hold while `raw` is verified, or `None` when too many
+    /// documents by unknown issuers are. One whose issuer is `known`, or whose
+    /// DID carries its keys, needs none.
+    pub fn look_up_for(&self, raw: &Value, known: impl Fn(&str) -> bool) -> Option<LookUp> {
+        let issuer = raw.get("issuer").and_then(Value::as_str);
+        let free = !Self::has_proof(raw)
+            || issuer.is_none_or(|i| {
+                i.starts_with("did:key:") || i.starts_with("did:peer:") || known(i)
+            });
+        if free {
+            return Some(LookUp(None));
+        }
+        let permit = Arc::clone(&self.unknown).try_acquire_owned().ok()?;
+        Some(LookUp(Some(permit)))
     }
 
     /// Whether `raw` carries a `proof` member.
@@ -308,6 +339,13 @@ pub(crate) fn key_for_purpose_in(
         .get("publicKeyMultibase")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid("verificationMethod carries no publicKeyMultibase"))?;
+    // Before it is decoded: base58 takes time in the square of the length, and whoever
+    // publishes the document chose this text.
+    if multibase.len() > MAX_KEY_CHARS {
+        return Err(invalid(
+            "verificationMethod key is too long for an Ed25519 key",
+        ));
+    }
     let raw = multibase
         .strip_prefix('z')
         .and_then(|b58| bs58::decode(b58).into_vec().ok())
@@ -454,6 +492,25 @@ mod tests {
         let mut big = small.clone();
         big["service"] = json!(["x".repeat(MAX_DID_DOCUMENT_BYTES)]);
         assert!(check_document_size(&big).is_err());
+    }
+
+    /// A key is refused by its length, before it is decoded.
+    #[test]
+    fn refuses_a_long_key_undecoded() {
+        let with_key = |key: String| {
+            let mut method = vm(DID);
+            method["publicKeyMultibase"] = json!(key);
+            let d = doc(method, json!([format!("{DID}#key-0")]));
+            authentication_key_in(&d, DID, &format!("{DID}#key-0"), chrono::Utc::now())
+        };
+        assert!(with_key(KEY_MB.into()).is_ok());
+        for chars in [MAX_KEY_CHARS + 1, MAX_DID_DOCUMENT_BYTES] {
+            // Not base58: decoding it would give another refusal.
+            let refused = with_key(format!("z{}", "0".repeat(chars - 1))).unwrap_err();
+            assert!(refused.to_string().contains("too long"), "{refused}");
+        }
+        let refused = with_key(format!("z{}", "0".repeat(MAX_KEY_CHARS - 1))).unwrap_err();
+        assert!(refused.to_string().contains("not base58btc"), "{refused}");
     }
 
     #[test]

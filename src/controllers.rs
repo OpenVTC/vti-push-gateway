@@ -93,6 +93,11 @@ impl ControllerPolicy {
         }
     }
 
+    /// Whether the operator named `did`, which open mode does for nobody.
+    pub fn lists(&self, did: &str) -> bool {
+        matches!(self, Self::Listed(_)) && self.allows(did)
+    }
+
     /// One line for the startup log.
     pub fn summary(&self) -> String {
         match self {

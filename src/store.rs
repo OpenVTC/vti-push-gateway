@@ -738,6 +738,15 @@ impl Store {
         }
     }
 
+    /// Whether `did` is `handle`'s controller VTA or on its allowlist.
+    pub fn names(&self, handle: &str, did: &str) -> bool {
+        let state = self.state.read().unwrap();
+        state.handles.get(handle).is_some_and(|rec| {
+            same_reference(&rec.controller_vta_did, did)
+                || rec.allowed_triggers.iter().any(|t| same_reference(t, did))
+        })
+    }
+
     /// Resolve a wake: the trigger DID must be on the handle's allowlist.
     pub fn authorize_wake(&self, handle: &str, trigger_did: &str) -> WakeAuthz {
         let state = self.state.read().unwrap();

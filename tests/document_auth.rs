@@ -1478,3 +1478,195 @@ async fn a_revoked_key_or_a_bad_signature_causes_no_fetch() {
     }
     assert_eq!(host.fetches(), 1);
 }
+
+// ─── Which issuers are looked up ────────────────────────────────────────────
+
+/// The host of every did:web. It has no document for the names that begin with
+/// `absent`, and its answer for any other is still pending.
+#[derive(Clone, Default)]
+struct PendingHost {
+    asked: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl affinidi_did_resolver_cache_sdk::AsyncResolver for PendingHost {
+    fn name(&self) -> &str {
+        "PendingHost"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        did: &'a affinidi_did_common::DID,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = affinidi_did_resolver_cache_sdk::Resolution>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if did.to_string().starts_with("did:web:absent") {
+            return Box::pin(std::future::ready(Some(Err(
+                affinidi_did_resolver_cache_sdk::ResolverError::ResolutionFailed(
+                    "no document".into(),
+                ),
+            ))));
+        }
+        Box::pin(std::future::pending())
+    }
+}
+
+impl PendingHost {
+    async fn gateway(&self) -> AppState {
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("resolver");
+        client.set_resolver(
+            affinidi_did_resolver_cache_sdk::MethodName::Web,
+            Box::new(self.clone()),
+        );
+        let mut st = test_state().await;
+        st.proofs = ProofVerifier::new(Arc::new(client));
+        st
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Wait until the host was asked `n` times.
+    async fn asked_times(&self, n: usize) {
+        let asking = async {
+            while self.asked() < n {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), asking)
+            .await
+            .unwrap_or_else(|_| panic!("asked {} times, not {n}", self.asked()));
+    }
+}
+
+/// A party known by `did`, whatever document its host has.
+fn party(did: &str) -> Party {
+    let secret = Secret::generate_ed25519(Some(&format!("{did}#key")), Some(&[7; 32]));
+    Party {
+        did: did.to_string(),
+        secret,
+    }
+}
+
+/// A `push/provision` for `handle` that `issuer` signs, sent by itself.
+async fn provision_by(st: &AppState, issuer: &Party, handle: &str) -> Value {
+    let prov = issuer
+        .sign(provision_doc(&issuer.did, handle, &issuer.did))
+        .await;
+    send(st, Some(&issuer.did), &prov).await
+}
+
+/// `n` documents by as many unknown issuers, all being verified.
+fn unknown_issuers(st: &AppState, handle: &str, n: usize) -> tokio::task::JoinSet<Value> {
+    let mut sent = tokio::task::JoinSet::new();
+    for i in 0..n {
+        let (st, handle) = (st.clone(), handle.to_string());
+        let issuer = party(&format!("did:web:issuer-{i}.example"));
+        sent.spawn(async move { provision_by(&st, &issuer, &handle).await });
+    }
+    sent
+}
+
+/// The issuer must be the transport's sender, and that is settled before the
+/// issuer's document is looked up.
+#[tokio::test]
+async fn a_document_by_another_than_its_sender_looks_nothing_up() {
+    for t in SENDER_CLAIMING {
+        let host = PendingHost::default();
+        let st = host.gateway().await;
+        let (sender, other) = (Party::new(), party("did:web:other.example"));
+        let prov = other.sign(provision_doc(&other.did, "h", &other.did)).await;
+        let sending = send_via(&st, t, &sender.did, &prov);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), sending)
+            .await
+            .expect("answered at once");
+        assert_eq!(error_code(&resp), "identityMismatch", "{t:?}: {resp}");
+        assert_eq!(host.asked(), 0, "{t:?}");
+    }
+}
+
+/// Only so many documents by unknown issuers are verified at once; known
+/// issuers are not counted.
+#[tokio::test]
+async fn unknown_issuers_leave_room_for_known_ones() {
+    const DOCUMENTS: usize = 64;
+    let host = PendingHost::default();
+    let st = host.gateway().await;
+    let vta = Party::new();
+    let handle = register(&st, &vta.did).await;
+    let mut sent = unknown_issuers(&st, &handle, DOCUMENTS);
+    let answered = async {
+        for _ in 0..DOCUMENTS - 16 {
+            let resp = sent.join_next().await.unwrap().unwrap();
+            assert_eq!(error_code(&resp), "unavailable", "{resp}");
+            assert_eq!(resp["payload"]["retryable"], true, "{resp}");
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), answered)
+        .await
+        .unwrap_or_else(|_| panic!("{} documents are being verified", host.asked()));
+    assert_eq!(host.asked(), 16);
+
+    // One that needs no host, and one the handle names, whose host is asked.
+    assert!(is_success(&provision_by(&st, &vta, &handle).await));
+    let named = party("did:web:named.example");
+    let handle = register(&st, &named.did).await;
+    let asking = provision_by(&st, &named, &handle);
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(200), asking).await;
+    assert_eq!(host.asked(), 17, "a known issuer is looked up");
+}
+
+/// An unknown issuer's document is counted until it is refused, or until its
+/// handler is given up.
+#[tokio::test]
+async fn a_document_no_longer_verified_is_not_counted() {
+    let host = PendingHost::default();
+    let st = host.gateway().await;
+    let handle = register(&st, &Party::new().did).await;
+    for i in 0..17 {
+        let absent = party(&format!("did:web:absent-{i}.example"));
+        let resp = provision_by(&st, &absent, &handle).await;
+        assert_eq!(error_code(&resp), "proofInvalid", "{resp}");
+    }
+    assert_eq!(host.asked(), 17);
+
+    let sent = unknown_issuers(&st, &handle, 16);
+    host.asked_times(17 + 16).await;
+    let next = party("did:web:absent-next.example");
+    let resp = provision_by(&st, &next, &handle).await;
+    assert_eq!(error_code(&resp), "unavailable", "{resp}");
+
+    // As the messaging service's own time limit does.
+    drop(sent);
+    let given_up = async {
+        while error_code(&provision_by(&st, &next, &handle).await) == "unavailable" {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), given_up)
+        .await
+        .expect("counted no more");
+    assert_eq!(host.asked(), 17 + 16 + 1);
+}
+
+/// A did:scid issuer is known by its DID. Over HTTPS nobody has proven the
+/// locator it is written with, so a document with one is counted.
+#[tokio::test]
+async fn a_known_issuer_with_a_locator_nobody_proved_is_counted() {
+    let host = PendingHost::default();
+    let st = host.gateway().await;
+    let vta = party("did:scid:vh:1:QmScid?src=vta.example");
+    let handle = register(&st, "did:scid:vh:1:QmScid").await;
+    let _sent = unknown_issuers(&st, &handle, 16);
+    host.asked_times(16).await;
+    let prov = vta.sign(provision_doc(&vta.did, &handle, &vta.did)).await;
+    let resp = send(&st, None, &prov).await;
+    assert_eq!(error_code(&resp), "unavailable", "{resp}");
+}

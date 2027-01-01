@@ -20,7 +20,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 # HTTP surface (the REST gateway transport of the push binding). axum/tower
 # mirror the trust-tasks-https binding's server stack.
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,13 +39,11 @@ rand = "0.10"
 # (TSP, DIDComm, HTTPS), all through one intake (src/intake.rs).
 # No spec families are enabled: the push/* bodies are modelled in src/types.rs,
 # so none of the deprecated prebuilt `specs::` modules is used.
-trust-tasks-rs = { version = "0.48", default-features = false }
+trust-tasks-rs = { version = "0.49", default-features = false }
 # The proof-purpose contract for a document's Data Integrity proof:
 # `ProofPurposeResolver` releases a key only for the relationship the proof
 # declares, and `PurposeBound` applies it when verifying (src/proof.rs).
-# 0.51.1 is the first with `ProofPurposeResolver::refresh`. It is on trust-tasks-rs
-# 0.49, so until affinidi-messaging-sdk moves there the graph holds a second copy of
-# both crates. No trust-tasks-rs type of this one crosses into the gateway.
+# 0.51.1 is the first with `ProofPurposeResolver::refresh`.
 trust-tasks-proof = "0.51.1"
 # Response document ids (urn:uuid).
 uuid = { version = "1", features = ["v4"] }
@@ -59,26 +57,26 @@ uuid = { version = "1", features = ["v4"] }
 # (src/tsp.rs). `affinidi-tdk/tsp` also forwards the messaging SDK's own `tsp`
 # ops (relationship accept) and re-exports `affinidi-tsp` as
 # `affinidi_tdk::tsp` — the same pair VTI's VTA and VTC enable.
-# These move in lockstep with `trust-tasks-rs`: didcomm-service 0.47 and
-# affinidi-tdk 0.61 are on `affinidi-messaging-sdk` 0.59 and trust-tasks-rs 0.48,
-# the set VTI is on. 0.47.1 is a floor, not cosmetic: earlier releases wrap the
+# These move in lockstep with `trust-tasks-rs`: didcomm-service 0.51 and
+# affinidi-tdk 0.65 are on `affinidi-messaging-sdk` 0.63 and trust-tasks-rs 0.49,
+# the set VTI is on. 0.47.1 was a floor, not cosmetic: earlier releases wrap the
 # answer to a ring from the gateway's own mediator in a forward that mediator
 # refuses, so it never learns the outcome and keeps ringing (affinidi-tdk-rs#1265).
-affinidi-messaging-didcomm-service = { version = "0.47.1", features = ["tsp"] }
-affinidi-tdk = { version = "0.61", features = ["tsp"] }
+affinidi-messaging-didcomm-service = { version = "0.51", features = ["tsp"] }
+affinidi-tdk = { version = "0.65", features = ["tsp"] }
 # The TSP Trust Task binding (https://trusttasks.org/binding/tsp/0.1): its
 # envelope type, so the gateway opens and wraps the same
 # `{"type": …/envelope, "document": …}` payload the rest of the stack sends.
-trust-tasks-tsp = { version = "0.50", default-features = false }
+trust-tasks-tsp = { version = "0.51", default-features = false }
 affinidi-secrets-resolver = "0.7"
 # Data Integrity (`eddsa-jcs-2022`, and with `ml-dsa` the `mldsa*-jcs-2024`
 # suites a hybrid service signs with beside it) verification of the proof a `push/provision`
 # or `push/wake` document carries, on every transport — the caller is the
 # document issuer that proof establishes, not the transport's sender
 # (src/proof.rs). Also signs the `test-wake*` helpers' documents.
-affinidi-data-integrity = { version = "0.11", features = ["ml-dsa"] }
+affinidi-data-integrity = { version = "0.11.2", features = ["ml-dsa"] }
 # Decodes the Multikey of a proof's verification method (src/proof.rs).
-affinidi-encoding = "0.2"
+affinidi-encoding = "0.2.6"
 # The acceptance window for a document's `issuedAt` and the retention of the
 # replay record are `SystemTime`; chrono reads the RFC 3339 times in a DID
 # document's verification methods (src/proof.rs) and writes them in tests.
@@ -102,10 +100,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # DIDComm listener's (`TDKConfig`) — because the graph holds one copy of this crate.
 # Every 0.11 release (affinidi-tdk 0.61, `affinidi-did-webs` 0.17) is past all
 # of the floors above.
-affinidi-did-resolver-cache-sdk = { version = "0.11", features = ["network", "did-webs"] }
+affinidi-did-resolver-cache-sdk = { version = "0.11.9", features = ["network", "did-webs"] }
 # did:scid identities (VTI-KEY-160): `scid::strip_scid_src` / `same_reference`
 # compare a DID URL carrying a `?src=` locator by its DID.
-affinidi-did-common = "0.6"
+affinidi-did-common = "0.6.12"
 tokio-util = "0.7"
 # Async push senders (real delivery — Web Push / APNs — is async HTTP).
 async-trait = "0.1"

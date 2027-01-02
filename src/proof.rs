@@ -390,7 +390,9 @@ impl ProofPurposeResolver for IssuerKeys {
             .split_once('#')
             .ok_or_else(|| refuse(invalid("verificationMethod is not a DID URL")))?;
         let resolved = self.client.resolve(did).await.map_err(|e| {
-            tracing::debug!(error = %e, did, "could not resolve the proof issuer");
+            // The DID's host may have written part of it: one line, and not long.
+            let error: String = e.to_string().chars().take(300).collect();
+            tracing::debug!(?error, did, "could not resolve the proof issuer");
             refuse(if says_did_is_unusable(&e) {
                 invalid("could not resolve the proof issuer's DID document")
             } else {

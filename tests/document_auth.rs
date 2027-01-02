@@ -19,7 +19,7 @@ use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_did_common::DID;
 use affinidi_did_resolver_cache_sdk::{
     AsyncResolver, DIDCacheClient, MethodName, Resolution, ResolverError,
-    config::DIDCacheConfigBuilder,
+    config::DIDCacheConfigBuilder, errors::NetworkFetchError,
 };
 use affinidi_secrets_resolver::secrets::Secret;
 use ed25519_dalek::SigningKey;
@@ -1669,4 +1669,61 @@ async fn a_known_issuer_with_a_locator_nobody_proved_is_counted() {
     let prov = vta.sign(provision_doc(&vta.did, &handle, &vta.did)).await;
     let resp = send(&st, None, &prov).await;
     assert_eq!(error_code(&resp), "unavailable", "{resp}");
+}
+
+/// A `did:web` host that answers every request with this failure.
+struct FailingHost(fn() -> ResolverError);
+
+impl AsyncResolver for FailingHost {
+    fn name(&self) -> &str {
+        "FailingHost"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        _did: &'a DID,
+    ) -> Pin<Box<dyn Future<Output = Resolution> + Send + 'a>> {
+        Box::pin(async move { Some(Err((self.0)())) })
+    }
+}
+
+/// A proof whose issuer's document could not be fetched was not checked: the
+/// sender is told to try again. Only an answer about the DID makes it invalid.
+#[tokio::test]
+async fn a_proof_whose_issuer_cannot_be_fetched_is_to_be_sent_again() {
+    fn fetch(status: Option<u16>) -> ResolverError {
+        let e = NetworkFetchError::new("failed");
+        ResolverError::NetworkFetch(match status {
+            Some(status) => e.with_status(status),
+            None => e,
+        })
+    }
+    let cases: [(fn() -> ResolverError, bool); 7] = [
+        (|| fetch(None), true),
+        (|| fetch(Some(503)), true),
+        (|| fetch(Some(429)), true),
+        (|| fetch(Some(404)), false),
+        (|| fetch(Some(410)), false),
+        (|| ResolverError::ResolutionFailed("bad log".into()), false),
+        (|| ResolverError::Deactivated("gone".into()), false),
+    ];
+    for (failure, again) in cases {
+        let what = failure().to_string();
+        let mut client = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .expect("resolver");
+        client.set_resolver(MethodName::Web, Box::new(FailingHost(failure)));
+        let mut st = test_state().await;
+        st.proofs = ProofVerifier::new(Arc::new(client));
+        let issuer = party("did:web:issuer.example");
+        let handle = register(&st, &issuer.did).await;
+
+        let resp = provision_by(&st, &issuer, &handle).await;
+        if again {
+            assert_eq!(error_code(&resp), "unavailable", "{what}: {resp}");
+            assert_eq!(resp["payload"]["retryable"], true, "{what}: {resp}");
+        } else {
+            assert!(is_refused(&resp), "{what}: {resp}");
+        }
+    }
 }

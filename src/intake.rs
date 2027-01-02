@@ -113,6 +113,9 @@ pub async fn authenticate(
         Ok(issuer) => issuer,
         Err(ProofError::Missing) => return Ok(None),
         Err(ProofError::Invalid(reason)) => return Err(RejectReason::ProofInvalid { reason }),
+        Err(ProofError::Unavailable) => {
+            return Err(RejectReason::Unavailable { retry_after: None });
+        }
     };
     if gateway_did.is_none() {
         return Err(RejectReason::TaskFailed {

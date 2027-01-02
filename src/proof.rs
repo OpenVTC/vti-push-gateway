@@ -56,6 +56,9 @@
 //! together, and a fetch that fails leaves the cached document in place. A
 //! revoked or expired method, a bad signature or any other fault causes none.
 //!
+//! When the issuer's DID document cannot be fetched at the moment, the proof was
+//! not checked: [`ProofError::Unavailable`], so that the caller tries again.
+//!
 //! Verification runs over the raw JSON body, not a typed round-trip, so it is
 //! faithful to what the issuer signed, unknown members included.
 //!
@@ -69,7 +72,7 @@ use std::time::Duration;
 use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use affinidi_data_integrity::{DataIntegrityError, DataIntegrityProof, ResolvedKey, VerifyOptions};
 use affinidi_did_common::scid::{same_reference, strip_scid_src};
-use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use affinidi_did_resolver_cache_sdk::{DIDCacheClient, errors::DIDCacheError};
 use affinidi_encoding::{Codec, decode_multikey_checked};
 use affinidi_secrets_resolver::secrets::KeyType;
 use async_trait::async_trait;
@@ -112,6 +115,10 @@ pub enum ProofError {
     /// A proof is present but does not establish the issuer.
     #[error("{0}")]
     Invalid(String),
+    /// The issuer's DID document could not be fetched now, so the proof was not
+    /// checked. Says nothing about the proof or the DID: try again later.
+    #[error("the issuer's DID document could not be fetched at the moment")]
+    Unavailable,
 }
 
 fn invalid(reason: impl Into<String>) -> ProofError {
@@ -320,6 +327,11 @@ impl ProofVerifier {
                     DataIntegrityError::Resolver(reason) if marked => not_listed(unmarked(&reason)),
                     // The key lookup's own reason says what was wrong with the
                     // issuer's key; anything else is the signature.
+                    DataIntegrityError::Resolver(reason)
+                        if reason == ProofError::Unavailable.to_string() =>
+                    {
+                        ProofError::Unavailable.into()
+                    }
                     DataIntegrityError::Resolver(reason) => invalid(reason).into(),
                     _ => invalid("proof signature does not verify").into(),
                 }
@@ -334,6 +346,25 @@ fn unmarked(reason: &str) -> &str {
     match verification_method_not_listed("") {
         DataIntegrityError::Resolver(marker) => reason.strip_prefix(&marker).unwrap_or(reason),
         _ => reason,
+    }
+}
+
+/// Whether a failed resolution is an answer about the DID: it is malformed,
+/// deactivated, of an unsupported method or does not verify, or its host says
+/// that there is no such document (404, 410). Anything else, a kind of error
+/// not known here included, is about reaching it.
+///
+/// With a resolver service (`GATEWAY_DID_RESOLVER_URL`), every error of that
+/// service is a `TransportError`, whatever it says about the DID, so none is
+/// taken for an answer here.
+fn says_did_is_unusable(e: &DIDCacheError) -> bool {
+    match e {
+        DIDCacheError::NetworkFetch(fetch) => matches!(fetch.status, Some(404 | 410)),
+        DIDCacheError::DIDError(_)
+        | DIDCacheError::Deactivated(_)
+        | DIDCacheError::UnsupportedMethod(_)
+        | DIDCacheError::ParsingError(_) => true,
+        _ => false,
     }
 }
 
@@ -360,7 +391,11 @@ impl ProofPurposeResolver for IssuerKeys {
             .ok_or_else(|| refuse(invalid("verificationMethod is not a DID URL")))?;
         let resolved = self.client.resolve(did).await.map_err(|e| {
             tracing::debug!(error = %e, did, "could not resolve the proof issuer");
-            refuse(invalid("could not resolve the proof issuer's DID document"))
+            refuse(if says_did_is_unusable(&e) {
+                invalid("could not resolve the proof issuer's DID document")
+            } else {
+                ProofError::Unavailable
+            })
         })?;
         let doc = serde_json::to_value(&resolved.doc)
             .map_err(|_| refuse(invalid("issuer DID document did not serialise")))?;
